@@ -1,0 +1,506 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function ownsSavedCampaign(savedCampaignId) {
+      return isValidId(savedCampaignId)
+        && exists(/databases/$(database)/documents/savedCampaigns/$(savedCampaignId))
+        && get(/databases/$(database)/documents/savedCampaigns/$(savedCampaignId)).data.userId == request.auth.uid;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid) && data.uid == request.auth.uid
+        && data.email is string && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.photoURL is string && data.photoURL.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPreferences(data) {
+      return data.keys().hasAll([
+          'userId', 'preferredNiches', 'customNiches', 'preferredPlatforms', 'minPayout',
+          'preferredCampaignTypes', 'difficultyTolerance', 'preferredDuration', 'searchKeywords',
+          'preferredSources', 'scoringWeights', 'recurringScheduleEnabled', 'recurringIntervalMinutes', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'preferredNiches', 'customNiches', 'preferredPlatforms', 'minPayout',
+          'preferredCampaignTypes', 'difficultyTolerance', 'preferredDuration', 'searchKeywords',
+          'preferredSources', 'scoringWeights', 'recurringScheduleEnabled', 'recurringIntervalMinutes', 'updatedAt'
+        ])
+        && isValidId(data.userId) && data.userId == request.auth.uid
+        && isValidStringList(data.preferredNiches, 20)
+        && isValidStringList(data.customNiches, 20)
+        && isValidStringList(data.preferredPlatforms, 10)
+        && (data.minPayout is int || data.minPayout is float) && data.minPayout >= 0 && data.minPayout <= 1000000
+        && isValidStringList(data.preferredCampaignTypes, 10)
+        && data.difficultyTolerance in ['Low', 'Medium', 'High']
+        && data.preferredDuration is string && data.preferredDuration.size() <= 80
+        && isValidStringList(data.searchKeywords, 25)
+        && isValidStringList(data.preferredSources, 30)
+        && data.scoringWeights is map
+        && data.scoringWeights.keys().hasOnly(['profitability', 'budget', 'difficulty', 'risk', 'nicheCompatibility', 'platformCompatibility'])
+        && data.recurringScheduleEnabled is bool
+        && data.recurringIntervalMinutes is int && data.recurringIntervalMinutes >= 5 && data.recurringIntervalMinutes <= 10080
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCampaignSource(data) {
+      return data.keys().hasAll(['userId', 'name', 'url', 'category', 'description', 'sourceType', 'isActive', 'isSuggested', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'name', 'url', 'category', 'description', 'sourceType', 'isActive', 'isSuggested', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.url is string && data.url.size() >= 1 && data.url.size() <= 1000
+        && data.category in ['Clipping marketplaces', 'Creator reward programs', 'Influencer platforms', 'Discord communities', 'Telegram communities', 'Social media', 'Creator websites', 'Other']
+        && data.description is string && data.description.size() <= 600
+        && data.sourceType in ['Public Web', 'Marketplace', 'Community', 'Direct Creator', 'Aggregator', 'Other']
+        && data.isActive is bool
+        && data.isSuggested is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDiscoveredCampaign(data) {
+      return data.keys().hasAll([
+          'discoveredByUid', 'visibility', 'dedupKey', 'campaignName', 'creatorOrBrand',
+          'sourceName', 'originalUrl', 'niches', 'payoutSummary', 'verifiedPayoutPer1k',
+          'supportedPlatforms', 'campaignType', 'deadline', 'snippet', 'verificationStatus',
+          'discoveredAt', 'lastCheckedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'discoveredByUid', 'visibility', 'dedupKey', 'campaignName', 'creatorOrBrand',
+          'sourceName', 'originalUrl', 'niches', 'payoutSummary', 'verifiedPayoutPer1k',
+          'supportedPlatforms', 'campaignType', 'deadline', 'snippet', 'verificationStatus',
+          'discoveredAt', 'lastCheckedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.discoveredByUid) && data.discoveredByUid == request.auth.uid
+        && data.visibility == 'public'
+        && data.dedupKey is string && data.dedupKey.size() >= 1 && data.dedupKey.size() <= 240
+        && data.campaignName is string && data.campaignName.size() >= 1 && data.campaignName.size() <= 220
+        && data.creatorOrBrand is string && data.creatorOrBrand.size() >= 1 && data.creatorOrBrand.size() <= 160
+        && data.sourceName is string && data.sourceName.size() >= 1 && data.sourceName.size() <= 140
+        && data.originalUrl is string && data.originalUrl.size() >= 1 && data.originalUrl.size() <= 1200
+        && isValidStringList(data.niches, 15)
+        && data.payoutSummary is string && data.payoutSummary.size() <= 200
+        && (data.verifiedPayoutPer1k == null || data.verifiedPayoutPer1k is int || data.verifiedPayoutPer1k is float)
+        && isValidStringList(data.supportedPlatforms, 10)
+        && data.campaignType is string && data.campaignType.size() <= 80
+        && data.deadline is string && data.deadline.size() <= 80
+        && data.snippet is string && data.snippet.size() <= 1200
+        && data.verificationStatus in ['Unverified lead', 'Source accessible', 'Campaign details confirmed', 'Potentially expired', 'Expired', 'Unavailable']
+        && data.discoveredAt is string && data.discoveredAt.size() <= 60
+        && data.lastCheckedAt is string && data.lastCheckedAt.size() <= 60
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedCampaign(data) {
+      return data.keys().hasAll([
+          'userId', 'discoveredCampaignId', 'analysisId', 'dedupKey', 'campaignName',
+          'creatorOrBrand', 'sourceName', 'originalUrl', 'campaignType', 'status',
+          'verificationStatus', 'niches', 'platforms', 'payoutPer1k', 'flatPayout',
+          'totalBudget', 'remainingBudget', 'deadline', 'notes', 'difficultyLevel',
+          'matchScores', 'isDemoData', 'discoveredAt', 'lastCheckedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'discoveredCampaignId', 'analysisId', 'dedupKey', 'campaignName',
+          'creatorOrBrand', 'sourceName', 'originalUrl', 'campaignType', 'status',
+          'verificationStatus', 'niches', 'platforms', 'payoutPer1k', 'flatPayout',
+          'totalBudget', 'remainingBudget', 'deadline', 'notes', 'difficultyLevel',
+          'matchScores', 'isDemoData', 'discoveredAt', 'lastCheckedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.discoveredCampaignId is string && data.discoveredCampaignId.size() <= 128
+        && data.analysisId is string && data.analysisId.size() <= 128
+        && data.dedupKey is string && data.dedupKey.size() >= 1 && data.dedupKey.size() <= 240
+        && data.campaignName is string && data.campaignName.size() >= 1 && data.campaignName.size() <= 220
+        && data.creatorOrBrand is string && data.creatorOrBrand.size() >= 1 && data.creatorOrBrand.size() <= 160
+        && data.sourceName is string && data.sourceName.size() <= 140
+        && data.originalUrl is string && data.originalUrl.size() <= 1200
+        && data.campaignType is string && data.campaignType.size() <= 80
+        && data.status in ['Discovered', 'Saved', 'Analyzing', 'Ready to Start', 'In Progress', 'Submitted', 'Under Review', 'Approved', 'Paid', 'Rejected', 'Archived']
+        && data.verificationStatus in ['Unverified lead', 'Source accessible', 'Campaign details confirmed', 'Potentially expired', 'Expired', 'Unavailable']
+        && isValidStringList(data.niches, 15)
+        && isValidStringList(data.platforms, 10)
+        && (data.payoutPer1k == null || data.payoutPer1k is int || data.payoutPer1k is float)
+        && (data.flatPayout == null || data.flatPayout is int || data.flatPayout is float)
+        && (data.totalBudget == null || data.totalBudget is int || data.totalBudget is float)
+        && (data.remainingBudget == null || data.remainingBudget is int || data.remainingBudget is float)
+        && data.deadline is string && data.deadline.size() <= 80
+        && data.notes is string && data.notes.size() <= 5000
+        && data.difficultyLevel in ['Low', 'Medium', 'High', 'Unknown']
+        && data.matchScores is map
+        && data.matchScores.keys().hasOnly(['overall', 'profitability', 'difficulty', 'risk', 'nicheCompatibility', 'confidence'])
+        && data.isDemoData is bool
+        && data.discoveredAt is string && data.discoveredAt.size() <= 60
+        && data.lastCheckedAt is string && data.lastCheckedAt.size() <= 60
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCampaignAnalysis(data) {
+      return data.keys().hasAll([
+          'userId', 'savedCampaignId', 'sourceType', 'sourceUrl', 'identity',
+          'financials', 'contentRequirements', 'restrictions', 'deadlinesAndApproval',
+          'verdict', 'confidenceScore', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'savedCampaignId', 'sourceType', 'sourceUrl', 'identity',
+          'financials', 'contentRequirements', 'restrictions', 'deadlinesAndApproval',
+          'verdict', 'confidenceScore', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.savedCampaignId is string && data.savedCampaignId.size() <= 128
+        && data.sourceType in ['url', 'text', 'screenshot', 'pdf', 'document']
+        && data.sourceUrl is string && data.sourceUrl.size() <= 1200
+        && data.identity is map
+        && data.financials is map
+        && data.contentRequirements is map
+        && data.restrictions is map
+        && data.deadlinesAndApproval is map
+        && data.verdict is map
+        && (data.confidenceScore is int || data.confidenceScore is float) && data.confidenceScore >= 0 && data.confidenceScore <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCampaignSubmission(data) {
+      return data.keys().hasAll([
+          'userId', 'savedCampaignId', 'campaignTitle', 'clipTitle', 'clipUrl',
+          'platform', 'submissionDate', 'approvalStatus', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'savedCampaignId', 'campaignTitle', 'clipTitle', 'clipUrl',
+          'platform', 'submissionDate', 'approvalStatus', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId) && data.userId == request.auth.uid
+        && isValidId(data.savedCampaignId)
+        && data.campaignTitle is string && data.campaignTitle.size() >= 1 && data.campaignTitle.size() <= 220
+        && data.clipTitle is string && data.clipTitle.size() >= 1 && data.clipTitle.size() <= 200
+        && data.clipUrl is string && data.clipUrl.size() <= 1200
+        && data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 50
+        && data.submissionDate is string && data.submissionDate.size() >= 1 && data.submissionDate.size() <= 40
+        && data.approvalStatus in ['Submitted', 'Under Review', 'Approved', 'Rejected']
+        && data.notes is string && data.notes.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClipPerformance(data) {
+      return data.keys().hasAll([
+          'userId', 'submissionId', 'savedCampaignId', 'campaignTitle', 'clipTitle',
+          'platform', 'views', 'recordedDate', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'submissionId', 'savedCampaignId', 'campaignTitle', 'clipTitle',
+          'platform', 'views', 'recordedDate', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId) && data.userId == request.auth.uid
+        && isValidId(data.submissionId)
+        && isValidId(data.savedCampaignId)
+        && data.campaignTitle is string && data.campaignTitle.size() >= 1 && data.campaignTitle.size() <= 220
+        && data.clipTitle is string && data.clipTitle.size() >= 1 && data.clipTitle.size() <= 200
+        && data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 50
+        && data.views is int && data.views >= 0 && data.views <= 2000000000
+        && data.recordedDate is string && data.recordedDate.size() >= 1 && data.recordedDate.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEarningRecord(data) {
+      return data.keys().hasAll([
+          'userId', 'savedCampaignId', 'submissionId', 'campaignTitle', 'clipTitle',
+          'platform', 'views', 'amount', 'currency', 'paymentStatus', 'submissionDate',
+          'paymentDate', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'savedCampaignId', 'submissionId', 'campaignTitle', 'clipTitle',
+          'platform', 'views', 'amount', 'currency', 'paymentStatus', 'submissionDate',
+          'paymentDate', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId) && data.userId == request.auth.uid
+        && isValidId(data.savedCampaignId)
+        && data.submissionId is string && data.submissionId.size() <= 128
+        && data.campaignTitle is string && data.campaignTitle.size() >= 1 && data.campaignTitle.size() <= 220
+        && data.clipTitle is string && data.clipTitle.size() >= 1 && data.clipTitle.size() <= 200
+        && data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 50
+        && data.views is int && data.views >= 0 && data.views <= 2000000000
+        && (data.amount is int || data.amount is float) && data.amount >= 0 && data.amount <= 10000000
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+        && data.paymentStatus in ['Pending', 'Approved', 'Paid']
+        && data.submissionDate is string && data.submissionDate.size() <= 40
+        && data.paymentDate is string && data.paymentDate.size() <= 40
+        && data.notes is string && data.notes.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSearchHistory(data) {
+      return data.keys().hasAll(['userId', 'keywords', 'niches', 'queriesGenerated', 'resultCount', 'newDiscoveriesCount', 'triggerType', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'keywords', 'niches', 'queriesGenerated', 'resultCount', 'newDiscoveriesCount', 'triggerType', 'createdAt'])
+        && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.keywords is string && data.keywords.size() <= 300
+        && isValidStringList(data.niches, 20)
+        && isValidStringList(data.queriesGenerated, 15)
+        && data.resultCount is int && data.resultCount >= 0 && data.resultCount <= 500
+        && data.newDiscoveriesCount is int && data.newDiscoveriesCount >= 0 && data.newDiscoveriesCount <= 500
+        && data.triggerType in ['manual', 'scheduled']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['userId', 'title', 'message', 'type', 'relatedCampaignId', 'isRead', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'title', 'message', 'type', 'relatedCampaignId', 'isRead', 'createdAt'])
+        && isValidId(data.userId) && data.userId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.type in ['discovery', 'deadline', 'budget', 'analysis', 'payment']
+        && data.relatedCampaignId is string && data.relatedCampaignId.size() <= 128
+        && data.isRead is bool
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isEmailVerified() && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isEmailVerified() && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /userPreferences/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isEmailVerified() && isValidId(userId)
+        && isValidUserPreferences(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) && isEmailVerified() && isValidId(userId)
+        && isValidUserPreferences(incoming())
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'preferredNiches', 'customNiches', 'preferredPlatforms', 'minPayout',
+          'preferredCampaignTypes', 'difficultyTolerance', 'preferredDuration', 'searchKeywords',
+          'preferredSources', 'scoringWeights', 'recurringScheduleEnabled', 'recurringIntervalMinutes', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /campaignSources/{sourceId} {
+      allow get: if isSignedIn() && isValidId(sourceId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isEmailVerified() && isValidId(sourceId)
+        && isValidCampaignSource(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isEmailVerified() && isValidId(sourceId)
+        && isValidCampaignSource(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'url', 'category', 'description', 'sourceType', 'isActive', 'updatedAt'])
+        );
+      allow delete: if isSignedIn() && isEmailVerified() && isValidId(sourceId) && existing().userId == request.auth.uid;
+    }
+
+    match /discoveredCampaigns/{campaignId} {
+      allow get: if isSignedIn() && isValidId(campaignId) && existing().visibility == 'public';
+      allow list: if isSignedIn() && resource.data.visibility == 'public';
+      allow create: if isSignedIn() && isEmailVerified() && isValidId(campaignId)
+        && isValidDiscoveredCampaign(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isEmailVerified() && isValidId(campaignId)
+        && isValidDiscoveredCampaign(incoming())
+        && existing().discoveredByUid == request.auth.uid
+        && incoming().discoveredByUid == existing().discoveredByUid
+        && incoming().visibility == existing().visibility
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'verificationStatus', 'lastCheckedAt', 'payoutSummary', 'verifiedPayoutPer1k', 'deadline', 'snippet', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isEmailVerified() && isValidId(campaignId) && existing().discoveredByUid == request.auth.uid;
+    }
+
+    match /savedCampaigns/{savedId} {
+      allow get: if isSignedIn() && isValidId(savedId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isEmailVerified() && isValidId(savedId)
+        && isValidSavedCampaign(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isEmailVerified() && isValidId(savedId)
+        && isValidSavedCampaign(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['analysisId', 'campaignName', 'creatorOrBrand', 'campaignType', 'niches', 'platforms', 'payoutPer1k', 'flatPayout', 'totalBudget', 'remainingBudget', 'deadline', 'difficultyLevel', 'matchScores', 'verificationStatus', 'lastCheckedAt', 'status', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['campaignName', 'creatorOrBrand', 'sourceName', 'originalUrl', 'campaignType', 'status', 'verificationStatus', 'niches', 'platforms', 'payoutPer1k', 'flatPayout', 'totalBudget', 'remainingBudget', 'deadline', 'notes', 'difficultyLevel', 'matchScores', 'lastCheckedAt', 'updatedAt'])
+        );
+      allow delete: if isSignedIn() && isEmailVerified() && isValidId(savedId) && existing().userId == request.auth.uid;
+    }
+
+    match /campaignAnalyses/{analysisId} {
+      allow get: if isSignedIn() && isValidId(analysisId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isEmailVerified() && isValidId(analysisId)
+        && isValidCampaignAnalysis(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isEmailVerified() && isValidId(analysisId)
+        && isValidCampaignAnalysis(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'savedCampaignId', 'identity', 'financials', 'contentRequirements',
+          'restrictions', 'deadlinesAndApproval', 'verdict', 'confidenceScore', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isEmailVerified() && isValidId(analysisId) && existing().userId == request.auth.uid;
+    }
+
+    match /campaignSubmissions/{submissionId} {
+      allow get: if isSignedIn() && isValidId(submissionId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isEmailVerified() && isValidId(submissionId)
+        && isValidCampaignSubmission(incoming())
+        && ownsSavedCampaign(incoming().savedCampaignId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isEmailVerified() && isValidId(submissionId)
+        && isValidCampaignSubmission(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().savedCampaignId == existing().savedCampaignId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['clipTitle', 'clipUrl', 'platform', 'submissionDate', 'approvalStatus', 'notes', 'updatedAt'])
+        );
+      allow delete: if isSignedIn() && isEmailVerified() && isValidId(submissionId) && existing().userId == request.auth.uid;
+    }
+
+    match /clipPerformance/{perfId} {
+      allow get: if isSignedIn() && isValidId(perfId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isEmailVerified() && isValidId(perfId)
+        && isValidClipPerformance(incoming())
+        && ownsSavedCampaign(incoming().savedCampaignId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isEmailVerified() && isValidId(perfId)
+        && isValidClipPerformance(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().savedCampaignId == existing().savedCampaignId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['views', 'recordedDate', 'updatedAt']);
+      allow delete: if isSignedIn() && isEmailVerified() && isValidId(perfId) && existing().userId == request.auth.uid;
+    }
+
+    match /earnings/{earningId} {
+      allow get: if isSignedIn() && isValidId(earningId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isEmailVerified() && isValidId(earningId)
+        && isValidEarningRecord(incoming())
+        && ownsSavedCampaign(incoming().savedCampaignId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isEmailVerified() && isValidId(earningId)
+        && isValidEarningRecord(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().savedCampaignId == existing().savedCampaignId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentDate', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['views', 'amount', 'paymentStatus', 'paymentDate', 'notes', 'updatedAt'])
+        );
+      allow delete: if isSignedIn() && isEmailVerified() && isValidId(earningId) && existing().userId == request.auth.uid;
+    }
+
+    match /searchHistory/{historyId} {
+      allow get: if isSignedIn() && isValidId(historyId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isEmailVerified() && isValidId(historyId)
+        && isValidSearchHistory(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isEmailVerified() && isValidId(historyId) && existing().userId == request.auth.uid;
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isEmailVerified() && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isEmailVerified() && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+      allow delete: if isSignedIn() && isEmailVerified() && isValidId(notificationId) && existing().userId == request.auth.uid;
+    }
+  }
+}

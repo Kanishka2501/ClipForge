@@ -1,0 +1,6 @@
+{
+  "name": "CLIPFORGE",
+  "description": "AI-powered clipping campaign intelligence workspace for discovering, analyzing, comparing, and managing paid creator clipping opportunities.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

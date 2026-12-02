@@ -1,0 +1,277 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile storing account identity.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Editor preferences for niches, platforms, minimum payout, scoring weights, and discovery.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "preferredNiches": { "type": "array", "description": "Max 20 selected niche tags." },
+        "customNiches": { "type": "array", "description": "Max 20 custom niche tags." },
+        "preferredPlatforms": { "type": "array", "description": "Max 10 target short-form platforms." },
+        "minPayout": { "type": "number", "description": "Minimum acceptable payout in USD." },
+        "preferredCampaignTypes": { "type": "array", "description": "Max 10 preferred campaign types." },
+        "difficultyTolerance": { "type": "string", "enum": ["Low", "Medium", "High"], "maxLength": 20 },
+        "preferredDuration": { "type": "string", "maxLength": 80 },
+        "searchKeywords": { "type": "array", "description": "Max 25 saved search keywords." },
+        "preferredSources": { "type": "array", "description": "Max 30 preferred source IDs or names." },
+        "scoringWeights": { "type": "object", "description": "User scoring weights for match engine." },
+        "recurringScheduleEnabled": { "type": "boolean" },
+        "recurringIntervalMinutes": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "preferredNiches", "customNiches", "preferredPlatforms", "minPayout", "preferredCampaignTypes", "difficultyTolerance", "preferredDuration", "searchKeywords", "preferredSources", "scoringWeights", "recurringScheduleEnabled", "recurringIntervalMinutes", "updatedAt"]
+    },
+    "CampaignSource": {
+      "title": "CampaignSource",
+      "description": "User-configured campaign discovery source.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "url": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "category": { "type": "string", "enum": ["Clipping marketplaces", "Creator reward programs", "Influencer platforms", "Discord communities", "Telegram communities", "Social media", "Creator websites", "Other"], "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 600 },
+        "sourceType": { "type": "string", "enum": ["Public Web", "Marketplace", "Community", "Direct Creator", "Aggregator", "Other"], "maxLength": 40 },
+        "isActive": { "type": "boolean" },
+        "isSuggested": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "url", "category", "description", "sourceType", "isActive", "isSuggested", "createdAt", "updatedAt"]
+    },
+    "DiscoveredCampaign": {
+      "title": "DiscoveredCampaign",
+      "description": "Publicly discovered clipping campaign lead with verification status.",
+      "type": "object",
+      "properties": {
+        "discoveredByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "visibility": { "type": "string", "enum": ["public"], "maxLength": 16 },
+        "dedupKey": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "campaignName": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "creatorOrBrand": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "sourceName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "originalUrl": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "niches": { "type": "array", "description": "Max 15 niche tags." },
+        "payoutSummary": { "type": "string", "maxLength": 200 },
+        "verifiedPayoutPer1k": { "type": "number" },
+        "supportedPlatforms": { "type": "array", "description": "Max 10 platforms." },
+        "campaignType": { "type": "string", "maxLength": 80 },
+        "deadline": { "type": "string", "maxLength": 80 },
+        "snippet": { "type": "string", "maxLength": 1200 },
+        "verificationStatus": { "type": "string", "enum": ["Unverified lead", "Source accessible", "Campaign details confirmed", "Potentially expired", "Expired", "Unavailable"], "maxLength": 40 },
+        "discoveredAt": { "type": "string", "format": "date-time" },
+        "lastCheckedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["discoveredByUid", "visibility", "dedupKey", "campaignName", "creatorOrBrand", "sourceName", "originalUrl", "niches", "payoutSummary", "supportedPlatforms", "campaignType", "deadline", "snippet", "verificationStatus", "discoveredAt", "lastCheckedAt", "createdAt", "updatedAt"]
+    },
+    "SavedCampaign": {
+      "title": "SavedCampaign",
+      "description": "User workspace campaign record with private notes, workflow status, and scoring.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "discoveredCampaignId": { "type": "string", "maxLength": 128 },
+        "analysisId": { "type": "string", "maxLength": 128 },
+        "dedupKey": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "campaignName": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "creatorOrBrand": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "sourceName": { "type": "string", "maxLength": 140 },
+        "originalUrl": { "type": "string", "maxLength": 1200 },
+        "campaignType": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["Discovered", "Saved", "Analyzing", "Ready to Start", "In Progress", "Submitted", "Under Review", "Approved", "Paid", "Rejected", "Archived"], "maxLength": 32 },
+        "verificationStatus": { "type": "string", "enum": ["Unverified lead", "Source accessible", "Campaign details confirmed", "Potentially expired", "Expired", "Unavailable"], "maxLength": 40 },
+        "niches": { "type": "array", "description": "Max 15 niche tags." },
+        "platforms": { "type": "array", "description": "Max 10 platform names." },
+        "payoutPer1k": { "type": "number" },
+        "flatPayout": { "type": "number" },
+        "totalBudget": { "type": "number" },
+        "remainingBudget": { "type": "number" },
+        "deadline": { "type": "string", "maxLength": 80 },
+        "notes": { "type": "string", "maxLength": 5000 },
+        "difficultyLevel": { "type": "string", "enum": ["Low", "Medium", "High", "Unknown"], "maxLength": 20 },
+        "matchScores": { "type": "object", "description": "Computed match score breakdown." },
+        "isDemoData": { "type": "boolean" },
+        "discoveredAt": { "type": "string", "maxLength": 80 },
+        "lastCheckedAt": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "dedupKey", "campaignName", "creatorOrBrand", "sourceName", "originalUrl", "campaignType", "status", "verificationStatus", "niches", "platforms", "deadline", "notes", "difficultyLevel", "matchScores", "isDemoData", "createdAt", "updatedAt"]
+    },
+    "CampaignAnalysis": {
+      "title": "CampaignAnalysis",
+      "description": "Structured Gemini campaign extraction and verdict.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "savedCampaignId": { "type": "string", "maxLength": 128 },
+        "sourceType": { "type": "string", "enum": ["url", "text", "screenshot", "pdf", "document"], "maxLength": 30 },
+        "sourceUrl": { "type": "string", "maxLength": 1200 },
+        "identity": { "type": "object" },
+        "financials": { "type": "object" },
+        "contentRequirements": { "type": "object" },
+        "restrictions": { "type": "object" },
+        "deadlinesAndApproval": { "type": "object" },
+        "verdict": { "type": "object" },
+        "confidenceScore": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "savedCampaignId", "sourceType", "sourceUrl", "identity", "financials", "contentRequirements", "restrictions", "deadlinesAndApproval", "verdict", "confidenceScore", "createdAt", "updatedAt"]
+    },
+    "CampaignSubmission": {
+      "title": "CampaignSubmission",
+      "description": "Submitted video clip tracking record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "savedCampaignId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "campaignTitle": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "clipTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "clipUrl": { "type": "string", "maxLength": 1200 },
+        "platform": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "submissionDate": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "approvalStatus": { "type": "string", "enum": ["Submitted", "Under Review", "Approved", "Rejected"], "maxLength": 30 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "savedCampaignId", "campaignTitle", "clipTitle", "clipUrl", "platform", "submissionDate", "approvalStatus", "notes", "createdAt", "updatedAt"]
+    },
+    "ClipPerformance": {
+      "title": "ClipPerformance",
+      "description": "Recorded view counts and performance milestones for a submitted clip.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "submissionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "savedCampaignId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "campaignTitle": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "clipTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "platform": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "views": { "type": "integer" },
+        "recordedDate": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "submissionId", "savedCampaignId", "campaignTitle", "clipTitle", "platform", "views", "recordedDate", "createdAt", "updatedAt"]
+    },
+    "EarningRecord": {
+      "title": "EarningRecord",
+      "description": "Realized or pending payment record linked to confirmed campaign payouts.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "savedCampaignId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "submissionId": { "type": "string", "maxLength": 128 },
+        "campaignTitle": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "clipTitle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "platform": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "views": { "type": "integer" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "paymentStatus": { "type": "string", "enum": ["Pending", "Approved", "Paid"], "maxLength": 20 },
+        "submissionDate": { "type": "string", "maxLength": 40 },
+        "paymentDate": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "savedCampaignId", "submissionId", "campaignTitle", "clipTitle", "platform", "views", "amount", "currency", "paymentStatus", "submissionDate", "paymentDate", "notes", "createdAt", "updatedAt"]
+    },
+    "SearchHistoryEntry": {
+      "title": "SearchHistoryEntry",
+      "description": "Record of a discovery search run.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "keywords": { "type": "string", "maxLength": 300 },
+        "niches": { "type": "array" },
+        "queriesGenerated": { "type": "array" },
+        "resultCount": { "type": "integer" },
+        "newDiscoveriesCount": { "type": "integer" },
+        "triggerType": { "type": "string", "enum": ["manual", "scheduled"], "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "keywords", "niches", "queriesGenerated", "resultCount", "newDiscoveriesCount", "triggerType", "createdAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "User workspace notification for deadlines, budgets, discoveries, or analyses.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "type": { "type": "string", "enum": ["discovery", "deadline", "budget", "analysis", "payment"], "maxLength": 30 },
+        "relatedCampaignId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "message", "type", "relatedCampaignId", "isRead", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents keyed by Auth UID."
+    },
+    "/userPreferences/{userId}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "User campaign scoring, niche, platform, and search preferences."
+    },
+    "/campaignSources/{sourceId}": {
+      "schema": { "$ref": "#/entities/CampaignSource" },
+      "description": "User-managed campaign discovery source directory entries."
+    },
+    "/discoveredCampaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/DiscoveredCampaign" },
+      "description": "Publicly discovered campaign leads separate from private user notes and earnings."
+    },
+    "/savedCampaigns/{savedId}": {
+      "schema": { "$ref": "#/entities/SavedCampaign" },
+      "description": "User's private campaign workspace entries and status tracking."
+    },
+    "/campaignAnalyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/CampaignAnalysis" },
+      "description": "Structured Gemini campaign analyses and verdicts owned by the user."
+    },
+    "/campaignSubmissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/CampaignSubmission" },
+      "description": "User clip submissions tied to saved campaigns."
+    },
+    "/clipPerformance/{perfId}": {
+      "schema": { "$ref": "#/entities/ClipPerformance" },
+      "description": "View counts and clip performance entries owned by the user."
+    },
+    "/earnings/{earningId}": {
+      "schema": { "$ref": "#/entities/EarningRecord" },
+      "description": "User earnings and payment status records."
+    },
+    "/searchHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/SearchHistoryEntry" },
+      "description": "Discovery search history logs per user."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "In-app alerts for discoveries, deadlines, and budgets per user."
+    }
+  }
+}
