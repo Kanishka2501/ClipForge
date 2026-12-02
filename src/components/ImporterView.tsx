@@ -61,6 +61,7 @@ export function ImporterView({
   const [urlWarning, setUrlWarning] = useState<string | null>(null);
   const [queue, setQueue] = useState<ImportDraftItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [textWarning, setTextWarning] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -207,6 +208,10 @@ export function ImporterView({
     setUrlWarning(null);
     const trimmed = urlInput.trim();
     if (!trimmed) return;
+    if (!sanitizeHref(trimmed)) {
+      setUrlWarning('Please enter a valid public URL starting with http:// or https://.');
+      return;
+    }
 
     setFetchingUrl(true);
     try {
@@ -245,14 +250,20 @@ export function ImporterView({
 
   const handleImportPastedText = (e: React.FormEvent) => {
     e.preventDefault();
+    setTextWarning(null);
     if (!textInput.trim()) return;
+    const rawRefUrl = optionalUrlForPaste.trim();
+    if (rawRefUrl && !sanitizeHref(rawRefUrl)) {
+      setTextWarning('Optional reference URL must start with http:// or https://.');
+      return;
+    }
 
     const firstLine = textInput.trim().split('\n')[0].slice(0, 70);
     const newItem: ImportDraftItem = {
       id: `imp-${Date.now()}`,
       label: firstLine || 'Pasted Campaign Brief',
       sourceType: 'text',
-      sourceUrl: optionalUrlForPaste.trim(),
+      sourceUrl: rawRefUrl,
       textContent: textInput.trim(),
       status: 'pending',
     };
@@ -288,55 +299,59 @@ export function ImporterView({
         continue;
       }
 
-      if (isText) {
-        let text = await file.text();
-        if (isHtml) {
-          const doc = new DOMParser().parseFromString(text, 'text/html');
-          doc.querySelectorAll('script, style, noscript, svg').forEach((el) => el.remove());
-          text = (doc.body?.textContent || text).replace(/\s+/g, ' ').trim();
-        }
-        if (!text.trim()) {
-          setFileError(`${file.name}: No readable text found in document.`);
-          continue;
-        }
-        const item: ImportDraftItem = {
-          id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          label: file.name,
-          sourceType: 'document',
-          sourceUrl: '',
-          textContent: text,
-          fileName: file.name,
-          status: 'pending',
-        };
-        setQueue((prev) => [item, ...prev]);
-        setSelectedId(item.id);
-        void runAnalysisForItem(item);
-      } else {
-        const base64 = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const result = String(reader.result || '');
-            const commaIdx = result.indexOf(',');
-            resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      try {
+        if (isText) {
+          let text = await file.text();
+          if (isHtml) {
+            const doc = new DOMParser().parseFromString(text, 'text/html');
+            doc.querySelectorAll('script, style, noscript, svg').forEach((el) => el.remove());
+            text = (doc.body?.textContent || text).replace(/\s+/g, ' ').trim();
+          }
+          if (!text.trim()) {
+            setFileError(`${file.name}: No readable text found in document.`);
+            continue;
+          }
+          const item: ImportDraftItem = {
+            id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            label: file.name,
+            sourceType: 'document',
+            sourceUrl: '',
+            textContent: text,
+            fileName: file.name,
+            status: 'pending',
           };
-          reader.onerror = () => reject(new Error('Failed to read file.'));
-          reader.readAsDataURL(file);
-        });
+          setQueue((prev) => [item, ...prev]);
+          setSelectedId(item.id);
+          void runAnalysisForItem(item);
+        } else {
+          const base64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const result = String(reader.result || '');
+              const commaIdx = result.indexOf(',');
+              resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+            };
+            reader.onerror = () => reject(new Error(`Failed to read ${file.name}.`));
+            reader.readAsDataURL(file);
+          });
 
-        const item: ImportDraftItem = {
-          id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          label: file.name,
-          sourceType: isPdf ? 'pdf' : 'screenshot',
-          sourceUrl: '',
-          textContent: '',
-          fileBase64: base64,
-          fileMimeType: file.type || (isPdf ? 'application/pdf' : 'image/png'),
-          fileName: file.name,
-          status: 'pending',
-        };
-        setQueue((prev) => [item, ...prev]);
-        setSelectedId(item.id);
-        void runAnalysisForItem(item);
+          const item: ImportDraftItem = {
+            id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            label: file.name,
+            sourceType: isPdf ? 'pdf' : 'screenshot',
+            sourceUrl: '',
+            textContent: '',
+            fileBase64: base64,
+            fileMimeType: file.type || (isPdf ? 'application/pdf' : 'image/png'),
+            fileName: file.name,
+            status: 'pending',
+          };
+          setQueue((prev) => [item, ...prev]);
+          setSelectedId(item.id);
+          void runAnalysisForItem(item);
+        }
+      } catch (readErr) {
+        setFileError(readErr instanceof Error ? readErr.message : `Could not read ${file.name}.`);
       }
     }
     e.target.value = '';
@@ -472,6 +487,11 @@ export function ImporterView({
                     className="w-full px-3 py-2 text-sm bg-[#080A0F] border border-white/10 rounded-lg text-white placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
                   />
                 </div>
+                {textWarning && (
+                  <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/30 text-xs text-rose-300">
+                    {textWarning}
+                  </div>
+                )}
                 <button
                   type="submit"
                   disabled={!textInput.trim()}

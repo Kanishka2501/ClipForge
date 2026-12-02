@@ -473,7 +473,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentDate', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['views', 'amount', 'paymentStatus', 'paymentDate', 'notes', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['clipTitle', 'platform', 'views', 'amount', 'paymentStatus', 'submissionDate', 'paymentDate', 'notes', 'updatedAt'])
         );
       allow delete: if isSignedIn() && isEmailVerified() && isValidId(earningId) && existing().userId == request.auth.uid;
     }

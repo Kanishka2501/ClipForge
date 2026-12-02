@@ -52,6 +52,7 @@ export function CompareView({
   }, [activeCampaigns]);
 
   const toggleSelect = (id: string) => {
+    setError(null);
     setSelectedIds((prev) =>
       prev.includes(id)
         ? prev.filter((x) => x !== id)
@@ -180,9 +181,38 @@ export function CompareView({
       {/* Selector & Sort Controls */}
       <div className="bg-[#10131C] border border-white/[0.08] rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-xs font-medium text-slate-300">
-            Select Campaigns ({selectedCampaigns.length}/4 selected)
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs font-medium text-slate-300">
+              Select Campaigns ({selectedCampaigns.length}/4 selected)
+            </p>
+            {candidatePool.length >= 2 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setSelectedIds(candidatePool.slice(0, 3).map((c) => c.id));
+                  }}
+                  className="px-2 py-0.5 text-[11px] rounded bg-white/[0.06] hover:bg-white/[0.1] text-slate-300"
+                >
+                  Select Top 3
+                </button>
+                {selectedIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setRecommendation(null);
+                      setSelectedIds([]);
+                    }}
+                    className="px-2 py-0.5 text-[11px] rounded bg-white/[0.04] hover:bg-white/[0.08] text-slate-400"
+                  >
+                    Clear
+                  </button>
+                )}
+              </>
+            )}
+          </div>
           <div className="flex items-center gap-2">
             <select
               value={nicheFilter}

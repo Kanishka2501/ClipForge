@@ -12,6 +12,7 @@ import {
   SlidersHorizontal,
   Table as TableIcon,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   CAMPAIGN_STATUSES,
@@ -19,13 +20,16 @@ import {
   SUPPORTED_PLATFORMS,
   type CampaignAnalysis,
   type CampaignStatus,
+  type CampaignSubmission,
+  type ClipPerformance,
+  type EarningRecord,
   type SavedCampaign,
   type ScoringWeights,
   type UserPreferences,
 } from '../types/clipforge';
 import {
   createSavedCampaign,
-  deleteSavedCampaign,
+  deleteSavedCampaignWithCascade,
   saveUserPreferences,
   updateSavedCampaignDetails,
   updateSavedCampaignStatus,
@@ -37,6 +41,7 @@ import {
   DEFAULT_SCORING_WEIGHTS,
   evaluateCampaignMatch,
   formatCurrency,
+  parseDeadlineTimestamp,
   sanitizeHref,
   type CampaignMatchReport,
 } from '../utils/scoring';
@@ -46,6 +51,9 @@ interface WorkspaceViewProps {
   uid: string;
   savedCampaigns: SavedCampaign[];
   analyses: CampaignAnalysis[];
+  submissions: CampaignSubmission[];
+  clipPerformance: ClipPerformance[];
+  earnings: EarningRecord[];
   preferences: UserPreferences;
   universalSearch: string;
   onInspectCampaign: (campaign: SavedCampaign) => void;
@@ -115,6 +123,9 @@ export function WorkspaceView({
   uid,
   savedCampaigns,
   analyses,
+  submissions,
+  clipPerformance,
+  earnings,
   preferences,
   universalSearch,
   onInspectCampaign,
@@ -146,6 +157,7 @@ export function WorkspaceView({
   const [newDeadline, setNewDeadline] = useState('');
   const [adding, setAdding] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     if (preferences.scoringWeights) {
@@ -157,6 +169,14 @@ export function WorkspaceView({
     ...preferences,
     scoringWeights: draftWeights,
   };
+
+  const allNicheOptions = Array.from(
+    new Set([
+      ...DEFAULT_NICHES,
+      ...(preferences.customNiches || []),
+      ...savedCampaigns.flatMap((c) => c.niches),
+    ]),
+  ).filter(Boolean);
 
   const totalDraftWeight =
     draftWeights.profitability +
@@ -267,9 +287,31 @@ export function WorkspaceView({
         const scoreA = matchById.get(a.id)?.scores.overall ?? a.matchScores.overall;
         return scoreB - scoreA;
       }
-      if (sortBy === 'payout') return (b.payoutPer1k || 0) - (a.payoutPer1k || 0);
-      if (sortBy === 'deadline') return (a.deadline || 'zzz').localeCompare(b.deadline || 'zzz');
-      return 0;
+      if (sortBy === 'payout') {
+        const valB = b.payoutPer1k ?? -1;
+        const valA = a.payoutPer1k ?? -1;
+        if (valB !== valA) return valB - valA;
+        return (b.flatPayout ?? -1) - (a.flatPayout ?? -1);
+      }
+      if (sortBy === 'deadline') {
+        const tsA = parseDeadlineTimestamp(a.deadline);
+        const tsB = parseDeadlineTimestamp(b.deadline);
+        if (tsA !== null && tsB !== null) return tsA - tsB;
+        if (tsA !== null) return -1;
+        if (tsB !== null) return 1;
+        const aMissing = !a.deadline || a.deadline === 'Not specified';
+        const bMissing = !b.deadline || b.deadline === 'Not specified';
+        if (aMissing !== bMissing) return aMissing ? 1 : -1;
+        return a.deadline.localeCompare(b.deadline);
+      }
+      const toEpoch = (c: SavedCampaign) => {
+        const ts = c.updatedAt as { toMillis?: () => number; seconds?: number } | undefined;
+        if (ts && typeof ts.toMillis === 'function') return ts.toMillis();
+        if (ts && typeof ts.seconds === 'number') return ts.seconds * 1000;
+        const parsed = Date.parse(c.discoveredAt || '');
+        return Number.isNaN(parsed) ? 0 : parsed;
+      };
+      return toEpoch(b) - toEpoch(a);
     });
 
   const handleQuickAdd = async (e: React.FormEvent) => {
@@ -279,10 +321,33 @@ export function WorkspaceView({
       setActionError('Original URL must start with http:// or https://.');
       return;
     }
+    let payoutNum: number | null = null;
+    if (newPayout.trim() !== '') {
+      const parsedPayout = Number(newPayout);
+      if (!Number.isFinite(parsedPayout) || parsedPayout < 0) {
+        setActionError('Payout per 1K must be a non-negative number.');
+        return;
+      }
+      payoutNum = parsedPayout;
+    }
+
+    const dedupKey = buildDedupKey(newUrl.trim(), newCreator.trim(), newName.trim());
+    const slugKey = buildDedupKey('', newCreator.trim(), newName.trim());
+    const existingDuplicate = savedCampaigns.find(
+      (c) =>
+        c.dedupKey === dedupKey ||
+        buildDedupKey('', c.creatorOrBrand, c.campaignName) === slugKey,
+    );
+    if (existingDuplicate) {
+      setActionError(
+        `A matching campaign ("${existingDuplicate.campaignName}") already exists in your workspace.`,
+      );
+      return;
+    }
+
     setActionError(null);
     setAdding(true);
     try {
-      const payoutNum = newPayout.trim() ? Number(newPayout) : null;
       const scores = computeMatchScores(
         {
           payoutPer1k: payoutNum,
@@ -301,7 +366,7 @@ export function WorkspaceView({
       await createSavedCampaign(uid, {
         discoveredCampaignId: '',
         analysisId: '',
-        dedupKey: buildDedupKey(newUrl.trim(), newCreator.trim(), newName.trim()),
+        dedupKey,
         campaignName: newName.trim(),
         creatorOrBrand: newCreator.trim(),
         sourceName: 'Manual Entry',
@@ -349,7 +414,13 @@ export function WorkspaceView({
   const handleDeleteCampaign = async (id: string) => {
     setActionError(null);
     try {
-      await deleteSavedCampaign(id);
+      await deleteSavedCampaignWithCascade(id, {
+        analyses,
+        submissions,
+        clipPerformance,
+        earnings,
+      });
+      setConfirmDeleteId(null);
     } catch (err) {
       setActionError(extractReadableFirestoreError(err, 'Failed to delete campaign.'));
     }
@@ -532,6 +603,7 @@ export function WorkspaceView({
           />
           <input
             type="number"
+            min="0"
             step="0.05"
             value={newPayout}
             onChange={(e) => setNewPayout(e.target.value)}
@@ -543,7 +615,7 @@ export function WorkspaceView({
             onChange={(e) => setNewNiche(e.target.value)}
             className="px-3 py-2 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-white"
           >
-            {DEFAULT_NICHES.map((n) => (
+            {allNicheOptions.map((n) => (
               <option key={n} value={n}>{n}</option>
             ))}
           </select>
@@ -619,7 +691,7 @@ export function WorkspaceView({
           className="px-3 py-1.5 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-slate-200"
         >
           <option value="All">All Niches</option>
-          {DEFAULT_NICHES.map((n) => (
+          {allNicheOptions.map((n) => (
             <option key={n} value={n}>{n}</option>
           ))}
         </select>
@@ -776,14 +848,34 @@ export function WorkspaceView({
                           >
                             <Archive className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteCampaign(item.id)}
-                            className="p-1.5 text-slate-400 hover:text-rose-400"
-                            aria-label="Delete campaign"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {confirmDeleteId === item.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteCampaign(item.id)}
+                                className="px-2 py-0.5 text-[10px] font-semibold rounded bg-rose-600 hover:bg-rose-500 text-white"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="p-1 text-slate-400 hover:text-white"
+                                aria-label="Cancel delete campaign"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(item.id)}
+                              className="p-1.5 text-slate-400 hover:text-rose-400"
+                              aria-label="Delete campaign"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

@@ -154,8 +154,18 @@ function ClipforgeApp() {
   }, [authReady, user]);
 
   // Real active-session scheduled discovery refresh when enabled by user
-  const latestDiscoveryStateRef = useRef({ discoveredCampaigns, sources, preferences });
-  latestDiscoveryStateRef.current = { discoveredCampaigns, sources, preferences };
+  const latestDiscoveryStateRef = useRef({
+    discoveredCampaigns,
+    savedCampaigns,
+    sources,
+    preferences,
+  });
+  latestDiscoveryStateRef.current = {
+    discoveredCampaigns,
+    savedCampaigns,
+    sources,
+    preferences,
+  };
 
   useEffect(() => {
     if (!authReady || !user || !preferences.recurringScheduleEnabled) return;
@@ -167,9 +177,18 @@ function ClipforgeApp() {
         const activeSources = snap.sources
           .filter((s) => s.isActive)
           .map((s) => ({ name: s.name, url: s.url, category: s.category }));
-        const existingKeys = snap.discoveredCampaigns.map((d) => d.dedupKey);
-        const existingSlugs = snap.discoveredCampaigns.map((d) =>
-          buildDedupKey('', d.creatorOrBrand, d.campaignName),
+        const existingKeys = Array.from(
+          new Set([
+            ...snap.discoveredCampaigns.map((d) => d.dedupKey),
+            ...snap.savedCampaigns.map((s) => s.dedupKey),
+          ]),
+        );
+        const existingSlugs = Array.from(
+          new Set(
+            [...snap.discoveredCampaigns, ...snap.savedCampaigns].map((d) =>
+              buildDedupKey('', d.creatorOrBrand, d.campaignName),
+            ),
+          ),
         );
         const res = await discoverPublicCampaigns({
           keywords: snap.preferences.searchKeywords?.[0] || '',
@@ -189,8 +208,12 @@ function ClipforgeApp() {
         for (const lead of res.leads) {
           if (!lead.originalUrl || existingKeySet.has(lead.dedupKey)) continue;
           existingKeySet.add(lead.dedupKey);
-          await saveDiscoveredCampaign(user.uid, lead);
-          savedCount += 1;
+          try {
+            await saveDiscoveredCampaign(user.uid, lead);
+            savedCount += 1;
+          } catch (saveErr) {
+            console.error('Scheduled discovery lead save failed:', saveErr);
+          }
         }
 
         await createSearchHistoryEntry(user.uid, {
@@ -476,6 +499,9 @@ function ClipforgeApp() {
               uid={user.uid}
               savedCampaigns={savedCampaigns}
               analyses={analyses}
+              submissions={submissions}
+              clipPerformance={clipPerformance}
+              earnings={earnings}
               preferences={preferences}
               universalSearch={universalSearch}
               onInspectCampaign={(camp) => setInspectedCampaignId(camp.id)}
@@ -522,8 +548,10 @@ function ClipforgeApp() {
           uid={user.uid}
           campaign={inspectedCampaign}
           analysis={inspectedAnalysis}
+          analyses={analyses}
           submissions={submissions}
           clipPerformance={clipPerformance}
+          earnings={earnings}
           preferences={preferences}
           onClose={() => setInspectedCampaignId(null)}
           onAnalyzeInImporter={(url, title, creator) => {

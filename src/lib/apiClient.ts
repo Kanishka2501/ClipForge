@@ -13,6 +13,64 @@ async function getAuthHeaders(): Promise<HeadersInit> {
   };
 }
 
+async function apiPostJson<T>(
+  endpoint: string,
+  payload: unknown,
+  options?: { timeoutMs?: number; fallbackError?: string; returnStatuses?: number[] },
+): Promise<{ status: number; ok: boolean; data: T }> {
+  const timeoutMs = options?.timeoutMs ?? 60_000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const headers = await getAuthHeaders();
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    const rawText = await res.text();
+    let parsed: Record<string, unknown> = {};
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        if (!res.ok) {
+          throw new Error(
+            res.status === 404
+              ? `API endpoint ${endpoint} is unavailable on this deployment (HTTP 404).`
+              : `Server returned an unexpected response (HTTP ${res.status}). Please try again.`,
+          );
+        }
+        throw new Error('Server returned a non-JSON response. Please retry.');
+      }
+    }
+
+    if (!res.ok) {
+      if (options?.returnStatuses?.includes(res.status)) {
+        return { status: res.status, ok: false, data: parsed as T };
+      }
+      const message =
+        (typeof parsed.error === 'string' && parsed.error) ||
+        (typeof parsed.reason === 'string' && parsed.reason) ||
+        options?.fallbackError ||
+        `Request failed (HTTP ${res.status}).`;
+      throw new Error(message);
+    }
+
+    return { status: res.status, ok: true, data: parsed as T };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Request timed out while waiting for the server. Please try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface DiscoverApiLead {
   campaignName: string;
   creatorOrBrand: string;
@@ -49,16 +107,16 @@ export async function discoverPublicCampaigns(payload: {
   duplicatesFilteredCount: number;
   executedAt: string;
 }> {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/discover', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
+  const { data } = await apiPostJson<{
+    leads: DiscoverApiLead[];
+    queriesGenerated: string[];
+    groundingChunksCount: number;
+    duplicatesFilteredCount: number;
+    executedAt: string;
+  }>('/api/discover', payload, {
+    timeoutMs: 95_000,
+    fallbackError: 'Discovery search failed.',
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Discovery search failed.');
-  }
   return data;
 }
 
@@ -72,18 +130,22 @@ export async function fetchPublicCampaignUrl(url: string): Promise<{
   reason: string;
   isPotentiallyExpired: boolean;
 }> {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/import/fetch-url', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ url }),
+  const { ok, data } = await apiPostJson<{
+    accessible: boolean;
+    url: string;
+    finalUrl: string;
+    statusCode: number;
+    title: string;
+    extractedText: string;
+    reason: string;
+    isPotentiallyExpired: boolean;
+  }>('/api/import/fetch-url', { url }, {
+    timeoutMs: 25_000,
+    fallbackError: 'Failed to fetch campaign URL.',
+    returnStatuses: [400],
   });
-  const data = await res.json();
-  if (!res.ok) {
-    if (typeof data?.accessible === 'boolean' && res.status === 400) {
-      return data;
-    }
-    throw new Error(data?.error || data?.reason || 'Failed to fetch campaign URL.');
+  if (!ok && typeof data?.accessible !== 'boolean') {
+    throw new Error(data?.reason || 'Failed to fetch campaign URL.');
   }
   return data;
 }
@@ -95,16 +157,16 @@ export async function verifyCampaignLink(url: string): Promise<{
   reason: string;
   lastCheckedAt: string;
 }> {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/verify-link', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ url }),
+  const { data } = await apiPostJson<{
+    accessible: boolean;
+    finalUrl?: string;
+    verificationStatus: VerificationStatus;
+    reason: string;
+    lastCheckedAt: string;
+  }>('/api/verify-link', { url }, {
+    timeoutMs: 25_000,
+    fallbackError: 'Link verification failed.',
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Link verification failed.');
-  }
   return data;
 }
 
@@ -119,16 +181,13 @@ export async function analyzeCampaignContent(payload: {
   analysis: Omit<CampaignAnalysis, 'id' | 'userId' | 'savedCampaignId' | 'sourceType' | 'sourceUrl' | 'createdAt' | 'updatedAt'>;
   analyzedAt: string;
 }> {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/analyze', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
+  const { data } = await apiPostJson<{
+    analysis: Omit<CampaignAnalysis, 'id' | 'userId' | 'savedCampaignId' | 'sourceType' | 'sourceUrl' | 'createdAt' | 'updatedAt'>;
+    analyzedAt: string;
+  }>('/api/analyze', payload, {
+    timeoutMs: 95_000,
+    fallbackError: 'Gemini campaign analysis failed.',
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Gemini campaign analysis failed.');
-  }
   return data;
 }
 
@@ -159,15 +218,13 @@ export async function requestComparisonRecommendation(payload: {
   rationale: string;
   caveats: string;
 }> {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/compare/recommend', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
+  const { data } = await apiPostJson<{
+    recommendedCampaignName: string;
+    rationale: string;
+    caveats: string;
+  }>('/api/compare/recommend', payload, {
+    timeoutMs: 60_000,
+    fallbackError: 'Comparison recommendation failed.',
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Comparison recommendation failed.');
-  }
   return data;
 }

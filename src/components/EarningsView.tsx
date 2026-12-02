@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Check, ExternalLink, Plus, Trash2 } from 'lucide-react';
+import { Check, ExternalLink, Pencil, Plus, Trash2, X } from 'lucide-react';
 import {
   SUPPORTED_PLATFORMS,
   type CampaignAnalysis,
@@ -27,11 +27,14 @@ import {
   recordClipViews,
   updateClipPerformanceViews,
   updateEarningPaymentStatus,
+  updateEarningRecord,
+  updateEarningViews,
   updateSubmissionStatus,
 } from '../lib/firestoreService';
 import { extractReadableFirestoreError } from '../lib/firebase';
 import {
   calculateRuleBasedPayout,
+  computeUniqueTotalViews,
   formatCompactNumber,
   formatCurrency,
   sanitizeHref,
@@ -66,11 +69,39 @@ export function EarningsView({
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successNotice, setSuccessNotice] = useState<string | null>(null);
   const [viewDrafts, setViewDrafts] = useState<Record<string, string>>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<{
+    clipTitle: string;
+    platform: string;
+    views: string;
+    amount: string;
+    paymentStatus: EarningRecord['paymentStatus'];
+    submissionDate: string;
+    paymentDate: string;
+    notes: string;
+  } | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [confirmDeleteEarningId, setConfirmDeleteEarningId] = useState<string | null>(null);
+  const [confirmDeleteSubId, setConfirmDeleteSubId] = useState<string | null>(null);
 
   const [estimateNote, setEstimateNote] = useState<string | null>(null);
 
-  const activeCampaignOptions = savedCampaigns.filter((c) => c.status !== 'Archived');
+  const activeCampaignOptions = useMemo(
+    () => savedCampaigns.filter((c) => c.status !== 'Archived'),
+    [savedCampaigns],
+  );
+
+  useEffect(() => {
+    if (
+      activeCampaignOptions.length > 0 &&
+      !activeCampaignOptions.some((c) => c.id === selectedCampaignId)
+    ) {
+      setSelectedCampaignId(activeCampaignOptions[0].id);
+    }
+  }, [activeCampaignOptions, selectedCampaignId]);
+
   const chosenCampaign =
     activeCampaignOptions.find((c) => c.id === selectedCampaignId) || activeCampaignOptions[0];
 
@@ -116,6 +147,7 @@ export function EarningsView({
   const handleLogResult = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setSuccessNotice(null);
     if (!chosenCampaign) {
       setError('Save or import a campaign first before logging clip earnings.');
       return;
@@ -129,8 +161,28 @@ export function EarningsView({
       setError('Clip URL must start with http:// or https://.');
       return;
     }
+    if (views.trim() !== '') {
+      const parsedViews = Number(views);
+      if (!Number.isFinite(parsedViews) || parsedViews < 0) {
+        setError('Recorded views cannot be negative.');
+        return;
+      }
+    }
+    if (amount.trim() !== '') {
+      const parsedAmount = Number(amount);
+      if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+        setError('Confirmed/claimed amount cannot be negative.');
+        return;
+      }
+    }
+
     const viewsNum = Math.max(0, Math.round(Number(views) || 0));
     const amountNum = Math.max(0, Number(amount) || 0);
+    const effectiveSubDate = submissionDate || new Date().toISOString().slice(0, 10);
+    const effectivePayDate =
+      paymentStatus === 'Paid'
+        ? paymentDate || new Date().toISOString().slice(0, 10)
+        : paymentDate;
 
     setSaving(true);
     try {
@@ -138,9 +190,9 @@ export function EarningsView({
         savedCampaignId: chosenCampaign.id,
         campaignTitle: chosenCampaign.campaignName,
         clipTitle: clipTitle.trim(),
-        clipUrl: clipUrl.trim(),
+        clipUrl: cleanClipUrl,
         platform,
-        submissionDate: submissionDate || new Date().toISOString().slice(0, 10),
+        submissionDate: effectiveSubDate,
         approvalStatus: paymentStatus === 'Pending' ? 'Submitted' : 'Approved',
         notes: notes.trim(),
       });
@@ -152,7 +204,7 @@ export function EarningsView({
         clipTitle: clipTitle.trim(),
         platform,
         views: viewsNum,
-        recordedDate: submissionDate || new Date().toISOString().slice(0, 10),
+        recordedDate: effectiveSubDate,
       });
 
       await createEarningRecord(uid, {
@@ -165,11 +217,8 @@ export function EarningsView({
         amount: amountNum,
         currency: 'USD',
         paymentStatus,
-        submissionDate: submissionDate || new Date().toISOString().slice(0, 10),
-        paymentDate:
-          paymentStatus === 'Paid'
-            ? paymentDate || new Date().toISOString().slice(0, 10)
-            : paymentDate,
+        submissionDate: effectiveSubDate,
+        paymentDate: effectivePayDate,
         notes: notes.trim(),
       });
 
@@ -182,6 +231,9 @@ export function EarningsView({
         });
       }
 
+      setSuccessNotice(
+        `Recorded "${clipTitle.trim()}" (${viewsNum.toLocaleString()} views · ${formatCurrency(amountNum)}).`,
+      );
       setClipTitle('');
       setClipUrl('');
       setViews('');
@@ -193,6 +245,77 @@ export function EarningsView({
       setError(extractReadableFirestoreError(err, 'Failed to log clip earnings.'));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveEditEarning = async (row: EarningRecord) => {
+    if (!editDraft) return;
+    setError(null);
+    setSuccessNotice(null);
+    const cleanTitle = editDraft.clipTitle.trim();
+    if (!cleanTitle) {
+      setError('Clip title cannot be empty.');
+      return;
+    }
+    const parsedViews = Number(editDraft.views);
+    if (!Number.isFinite(parsedViews) || parsedViews < 0) {
+      setError('Views must be a non-negative number.');
+      return;
+    }
+    const parsedAmount = Number(editDraft.amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+      setError('Amount must be a non-negative number.');
+      return;
+    }
+
+    const nextViews = Math.max(0, Math.round(parsedViews));
+    const nextAmount = Math.round(parsedAmount * 100) / 100;
+    const nextPayDate =
+      editDraft.paymentStatus === 'Paid'
+        ? editDraft.paymentDate || new Date().toISOString().slice(0, 10)
+        : editDraft.paymentDate;
+
+    setSavingEdit(true);
+    try {
+      await updateEarningRecord(row.id, {
+        clipTitle: cleanTitle,
+        platform: editDraft.platform,
+        views: nextViews,
+        amount: nextAmount,
+        paymentStatus: editDraft.paymentStatus,
+        submissionDate: editDraft.submissionDate,
+        paymentDate: nextPayDate,
+        notes: editDraft.notes.trim(),
+      });
+
+      if (row.submissionId) {
+        const linkedPerf = clipPerformance.find((p) => p.submissionId === row.submissionId);
+        const today = new Date().toISOString().slice(0, 10);
+        if (linkedPerf) {
+          await updateClipPerformanceViews(linkedPerf.id, nextViews, today);
+        } else {
+          await recordClipViews(uid, {
+            submissionId: row.submissionId,
+            savedCampaignId: row.savedCampaignId,
+            campaignTitle: row.campaignTitle,
+            clipTitle: cleanTitle,
+            platform: editDraft.platform,
+            views: nextViews,
+            recordedDate: today,
+          });
+        }
+        if (editDraft.paymentStatus !== 'Pending') {
+          await updateSubmissionStatus(row.submissionId, 'Approved').catch(() => {});
+        }
+      }
+
+      setEditingId(null);
+      setEditDraft(null);
+      setSuccessNotice(`Updated earning record for "${cleanTitle}".`);
+    } catch (err) {
+      setError(extractReadableFirestoreError(err, 'Failed to update earning record.'));
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -223,10 +346,7 @@ export function EarningsView({
       .filter((e) => parseDateMs(e.paymentDate || e.submissionDate) >= monthAgo)
       .reduce((sum, e) => sum + e.amount, 0);
 
-    const totalViews = Math.max(
-      clipPerformance.reduce((sum, p) => sum + p.views, 0),
-      earnings.reduce((sum, e) => sum + e.views, 0),
-    );
+    const totalViews = computeUniqueTotalViews(clipPerformance, earnings);
 
     const realizedViews = realizedRecords.reduce((sum, e) => sum + e.views, 0);
     const avgRealizedRpm = realizedViews > 0 ? (totalEarnings / realizedViews) * 1000 : 0;
@@ -427,6 +547,11 @@ export function EarningsView({
             {error}
           </div>
         )}
+        {successNotice && (
+          <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-300">
+            {successNotice}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="space-y-1">
@@ -535,6 +660,18 @@ export function EarningsView({
               className="w-full px-3 py-2 text-xs font-mono bg-[#080A0F] border border-white/10 rounded-lg text-white"
             />
           </div>
+
+          <div className="space-y-1">
+            <label className="block text-xs text-slate-400">
+              Payment Date {paymentStatus === 'Paid' ? '(defaults today)' : '(optional)'}
+            </label>
+            <input
+              type="date"
+              value={paymentDate}
+              onChange={(e) => setPaymentDate(e.target.value)}
+              className="w-full px-3 py-2 text-xs font-mono bg-[#080A0F] border border-white/10 rounded-lg text-white"
+            />
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -583,80 +720,261 @@ export function EarningsView({
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.06] text-xs">
-              {earnings.map((row) => (
-                <tr key={row.id} className="hover:bg-white/[0.02]">
-                  <td className="py-3 px-4">
-                    <p className="font-medium text-white">{row.clipTitle}</p>
-                    <p className="text-[11px] text-slate-400">{row.campaignTitle}</p>
-                  </td>
-                  <td className="py-3 px-3 text-slate-300">{row.platform}</td>
-                  <td className="py-3 px-3 text-right font-mono text-slate-200 tabular-nums">
-                    {row.views.toLocaleString()}
-                  </td>
-                  <td className="py-3 px-3 font-mono text-slate-400 tabular-nums">
-                    {row.submissionDate || '—'}
-                  </td>
-                  <td className="py-3 px-3">
-                    <span
-                      className={`font-medium ${
-                        row.paymentStatus === 'Paid'
-                          ? 'text-emerald-400'
-                          : row.paymentStatus === 'Approved'
-                            ? 'text-blue-400'
-                            : 'text-amber-400'
-                      }`}
-                    >
-                      {row.paymentStatus}
-                    </span>
-                  </td>
-                  <td className="py-3 px-3 font-mono text-slate-400 tabular-nums">
-                    {row.paymentDate || '—'}
-                  </td>
-                  <td className="py-3 px-3 text-right font-mono font-semibold text-white tabular-nums">
-                    {formatCurrency(row.amount, row.currency)}
-                  </td>
-                  <td className="py-3 px-4 text-right">
-                    <div className="inline-flex items-center gap-1.5">
-                      {row.paymentStatus !== 'Paid' && (
+              {earnings.map((row) => {
+                const isEditing = editingId === row.id && editDraft !== null;
+                if (isEditing && editDraft) {
+                  return (
+                    <tr key={row.id} className="bg-blue-950/15">
+                      <td className="py-3 px-4 space-y-1.5">
+                        <input
+                          type="text"
+                          value={editDraft.clipTitle}
+                          onChange={(e) =>
+                            setEditDraft((d) => (d ? { ...d, clipTitle: e.target.value } : d))
+                          }
+                          aria-label="Edit clip title"
+                          className="w-full px-2 py-1 text-xs bg-[#080A0F] border border-white/15 rounded text-white"
+                        />
+                        <input
+                          type="text"
+                          value={editDraft.notes}
+                          onChange={(e) =>
+                            setEditDraft((d) => (d ? { ...d, notes: e.target.value } : d))
+                          }
+                          placeholder="Notes..."
+                          aria-label="Edit notes"
+                          className="w-full px-2 py-1 text-[11px] bg-[#080A0F] border border-white/10 rounded text-slate-300"
+                        />
+                      </td>
+                      <td className="py-3 px-3">
+                        <select
+                          value={editDraft.platform}
+                          onChange={(e) =>
+                            setEditDraft((d) => (d ? { ...d, platform: e.target.value } : d))
+                          }
+                          className="px-2 py-1 text-xs bg-[#080A0F] border border-white/15 rounded text-white"
+                        >
+                          {SUPPORTED_PLATFORMS.map((p) => (
+                            <option key={p} value={p}>{p}</option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="py-3 px-3 text-right">
+                        <input
+                          type="number"
+                          min="0"
+                          value={editDraft.views}
+                          onChange={(e) =>
+                            setEditDraft((d) => (d ? { ...d, views: e.target.value } : d))
+                          }
+                          className="w-24 px-2 py-1 text-xs font-mono text-right bg-[#080A0F] border border-white/15 rounded text-white"
+                        />
+                      </td>
+                      <td className="py-3 px-3">
+                        <input
+                          type="date"
+                          value={editDraft.submissionDate}
+                          onChange={(e) =>
+                            setEditDraft((d) => (d ? { ...d, submissionDate: e.target.value } : d))
+                          }
+                          className="px-2 py-1 text-xs font-mono bg-[#080A0F] border border-white/15 rounded text-white"
+                        />
+                      </td>
+                      <td className="py-3 px-3">
+                        <select
+                          value={editDraft.paymentStatus}
+                          onChange={(e) =>
+                            setEditDraft((d) =>
+                              d
+                                ? {
+                                    ...d,
+                                    paymentStatus: e.target.value as EarningRecord['paymentStatus'],
+                                  }
+                                : d,
+                            )
+                          }
+                          className="px-2 py-1 text-xs bg-[#080A0F] border border-white/15 rounded text-white"
+                        >
+                          <option value="Pending">Pending</option>
+                          <option value="Approved">Approved</option>
+                          <option value="Paid">Paid</option>
+                        </select>
+                      </td>
+                      <td className="py-3 px-3">
+                        <input
+                          type="date"
+                          value={editDraft.paymentDate}
+                          onChange={(e) =>
+                            setEditDraft((d) => (d ? { ...d, paymentDate: e.target.value } : d))
+                          }
+                          className="px-2 py-1 text-xs font-mono bg-[#080A0F] border border-white/15 rounded text-white"
+                        />
+                      </td>
+                      <td className="py-3 px-3 text-right">
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={editDraft.amount}
+                          onChange={(e) =>
+                            setEditDraft((d) => (d ? { ...d, amount: e.target.value } : d))
+                          }
+                          className="w-24 px-2 py-1 text-xs font-mono text-right bg-[#080A0F] border border-white/15 rounded text-white"
+                        />
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={savingEdit}
+                            onClick={() => void handleSaveEditEarning(row)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded bg-blue-600 hover:bg-blue-500 text-white"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>{savingEdit ? 'Saving...' : 'Save'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingId(null);
+                              setEditDraft(null);
+                            }}
+                            className="p-1 text-slate-400 hover:text-white"
+                            aria-label="Cancel edit"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                }
+
+                return (
+                  <tr key={row.id} className="hover:bg-white/[0.02]">
+                    <td className="py-3 px-4">
+                      <p className="font-medium text-white">{row.clipTitle}</p>
+                      <p className="text-[11px] text-slate-400">{row.campaignTitle}</p>
+                      {row.notes && (
+                        <p className="text-[10px] text-slate-500 mt-0.5 truncate max-w-[240px]">
+                          {row.notes}
+                        </p>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 text-slate-300">{row.platform}</td>
+                    <td className="py-3 px-3 text-right font-mono text-slate-200 tabular-nums">
+                      {row.views.toLocaleString()}
+                    </td>
+                    <td className="py-3 px-3 font-mono text-slate-400 tabular-nums">
+                      {row.submissionDate || '—'}
+                    </td>
+                    <td className="py-3 px-3">
+                      <span
+                        className={`font-medium ${
+                          row.paymentStatus === 'Paid'
+                            ? 'text-emerald-400'
+                            : row.paymentStatus === 'Approved'
+                              ? 'text-blue-400'
+                              : 'text-amber-400'
+                        }`}
+                      >
+                        {row.paymentStatus}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 font-mono text-slate-400 tabular-nums">
+                      {row.paymentDate || '—'}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono font-semibold text-white tabular-nums">
+                      {formatCurrency(row.amount, row.currency)}
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        {row.paymentStatus !== 'Paid' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setError(null);
+                              setSuccessNotice(null);
+                              try {
+                                const today = new Date().toISOString().slice(0, 10);
+                                await updateEarningPaymentStatus(row.id, 'Paid', today);
+                                if (row.submissionId) {
+                                  await updateSubmissionStatus(row.submissionId, 'Approved').catch(() => {});
+                                }
+                                setSuccessNotice(`Marked "${row.clipTitle}" as Paid.`);
+                              } catch (err) {
+                                setError(extractReadableFirestoreError(err, 'Failed to mark payout as paid.'));
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>Mark Paid</span>
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={async () => {
-                            setError(null);
-                            try {
-                              const today = new Date().toISOString().slice(0, 10);
-                              await updateEarningPaymentStatus(row.id, 'Paid', today);
-                              if (row.submissionId) {
-                                await updateSubmissionStatus(row.submissionId, 'Approved').catch(() => {});
-                              }
-                            } catch (err) {
-                              setError(extractReadableFirestoreError(err, 'Failed to mark payout as paid.'));
-                            }
+                          onClick={() => {
+                            setEditingId(row.id);
+                            setEditDraft({
+                              clipTitle: row.clipTitle,
+                              platform: row.platform,
+                              views: String(row.views),
+                              amount: String(row.amount),
+                              paymentStatus: row.paymentStatus,
+                              submissionDate: row.submissionDate || '',
+                              paymentDate: row.paymentDate || '',
+                              notes: row.notes || '',
+                            });
                           }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300"
+                          className="p-1.5 text-slate-400 hover:text-blue-400"
+                          aria-label="Edit earning record"
                         >
-                          <Check className="w-3 h-3" />
-                          <span>Mark Paid</span>
+                          <Pencil className="w-3.5 h-3.5" />
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          setError(null);
-                          try {
-                            await deleteEarningRecord(row.id);
-                          } catch (err) {
-                            setError(extractReadableFirestoreError(err, 'Failed to delete earning record.'));
-                          }
-                        }}
-                        className="p-1.5 text-slate-400 hover:text-rose-400"
-                        aria-label="Delete earning record"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        {confirmDeleteEarningId === row.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setError(null);
+                                setSuccessNotice(null);
+                                try {
+                                  await deleteEarningRecord(row.id);
+                                  setConfirmDeleteEarningId(null);
+                                  setSuccessNotice(`Deleted earning record "${row.clipTitle}".`);
+                                } catch (err) {
+                                  setError(extractReadableFirestoreError(err, 'Failed to delete earning record.'));
+                                }
+                              }}
+                              className="px-2 py-0.5 text-[10px] font-semibold rounded bg-rose-600 hover:bg-rose-500 text-white"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteEarningId(null)}
+                              className="p-1 text-slate-400 hover:text-white"
+                              aria-label="Cancel delete"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteEarningId(row.id)}
+                            className="p-1.5 text-slate-400 hover:text-rose-400"
+                            aria-label="Delete earning record"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
@@ -745,8 +1063,14 @@ export function EarningsView({
                           type="button"
                           onClick={async () => {
                             setError(null);
+                            setSuccessNotice(null);
+                            const parsed = Number(draftVal);
+                            if (!Number.isFinite(parsed) || parsed < 0) {
+                              setError('Views must be a non-negative number.');
+                              return;
+                            }
                             try {
-                              const nextViews = Math.max(0, Math.round(Number(draftVal) || 0));
+                              const nextViews = Math.max(0, Math.round(parsed));
                               const today = new Date().toISOString().slice(0, 10);
                               if (perf) {
                                 await updateClipPerformanceViews(perf.id, nextViews, today);
@@ -761,6 +1085,16 @@ export function EarningsView({
                                   recordedDate: today,
                                 });
                               }
+                              const linkedEarnings = earnings.filter((er) => er.submissionId === sub.id);
+                              await Promise.all(
+                                linkedEarnings.map((er) => updateEarningViews(er.id, nextViews)),
+                              );
+                              setViewDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[sub.id];
+                                return next;
+                              });
+                              setSuccessNotice(`Updated views for "${sub.clipTitle}" (${nextViews.toLocaleString()}).`);
                             } catch (err) {
                               setError(extractReadableFirestoreError(err, 'Failed to update tracked views.'));
                             }
@@ -784,23 +1118,46 @@ export function EarningsView({
                             <span>Clip</span>
                           </a>
                         )}
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setError(null);
-                            try {
-                              const linkedPerfs = clipPerformance.filter((p) => p.submissionId === sub.id);
-                              await deleteSubmission(sub.id);
-                              await Promise.all(linkedPerfs.map((p) => deleteClipPerformance(p.id)));
-                            } catch (err) {
-                              setError(extractReadableFirestoreError(err, 'Failed to delete submission.'));
-                            }
-                          }}
-                          className="p-1.5 text-slate-400 hover:text-rose-400"
-                          aria-label="Delete submission"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {confirmDeleteSubId === sub.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setError(null);
+                                setSuccessNotice(null);
+                                try {
+                                  const linkedPerfs = clipPerformance.filter((p) => p.submissionId === sub.id);
+                                  await deleteSubmission(sub.id);
+                                  await Promise.all(linkedPerfs.map((p) => deleteClipPerformance(p.id)));
+                                  setConfirmDeleteSubId(null);
+                                  setSuccessNotice(`Deleted clip submission "${sub.clipTitle}".`);
+                                } catch (err) {
+                                  setError(extractReadableFirestoreError(err, 'Failed to delete submission.'));
+                                }
+                              }}
+                              className="px-2 py-0.5 text-[10px] font-semibold rounded bg-rose-600 hover:bg-rose-500 text-white"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSubId(null)}
+                              className="p-1 text-slate-400 hover:text-white"
+                              aria-label="Cancel delete submission"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSubId(sub.id)}
+                            className="p-1.5 text-slate-400 hover:text-rose-400"
+                            aria-label="Delete submission"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

@@ -744,4 +744,58 @@ export function getConfidenceTier(score: number): 'High' | 'Medium' | 'Low' {
   return 'Low';
 }
 
+/**
+ * Computes deduplicated total views across clipPerformance and earnings records.
+ * Records sharing the same submissionId take the higher tracked view count so
+ * linked submissions are never double-counted while unlinked records are preserved.
+ */
+export function computeUniqueTotalViews(
+  clipPerformance: Array<{ submissionId?: string; views?: number }>,
+  earnings: Array<{ submissionId?: string; views?: number }>,
+): number {
+  const bySubmission = new Map<string, number>();
+  let unlinkedTotal = 0;
 
+  for (const p of clipPerformance) {
+    const v = Math.max(0, Math.round(Number(p.views) || 0));
+    const subId = (p.submissionId || '').trim();
+    if (subId) {
+      bySubmission.set(subId, Math.max(bySubmission.get(subId) ?? 0, v));
+    } else {
+      unlinkedTotal += v;
+    }
+  }
+
+  for (const e of earnings) {
+    const v = Math.max(0, Math.round(Number(e.views) || 0));
+    const subId = (e.submissionId || '').trim();
+    if (subId) {
+      bySubmission.set(subId, Math.max(bySubmission.get(subId) ?? 0, v));
+    } else {
+      unlinkedTotal += v;
+    }
+  }
+
+  let total = unlinkedTotal;
+  for (const v of bySubmission.values()) {
+    total += v;
+  }
+  return total;
+}
+
+/**
+ * Parses a campaign deadline string into UTC epoch milliseconds, or returns null
+ * for missing, unparseable, or ongoing/rolling windows.
+ */
+export function parseDeadlineTimestamp(deadline: string | null | undefined): number | null {
+  if (!isSpecifiedField(deadline)) return null;
+  const trimmed = (deadline || '').trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('ongoing') || lower.includes('rolling') || lower === 'open') {
+    return null;
+  }
+  const ms = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? Date.parse(`${trimmed}T23:59:59Z`)
+    : Date.parse(trimmed);
+  return Number.isNaN(ms) ? null : ms;
+}

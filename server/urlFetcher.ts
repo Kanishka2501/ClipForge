@@ -157,12 +157,70 @@ function detectExpirySignal(text: string): 'expired' | 'potentially_expired' | n
   return null;
 }
 
+export async function resolvePublicRedirectUrl(rawUrl: string): Promise<string | null> {
+  let currentUrl: URL;
+  try {
+    currentUrl = await assertSafePublicUrl(rawUrl);
+  } catch {
+    return null;
+  }
+
+  for (let hop = 0; hop < 5; hop++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    let response: Response | null = null;
+    try {
+      response = await fetch(currentUrl.toString(), {
+        method: 'HEAD',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; ClipforgeResearchBot/1.0)',
+        },
+      });
+      if (response.status === 405 || response.status === 501) {
+        response.body?.cancel().catch(() => {});
+        response = await fetch(currentUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; ClipforgeResearchBot/1.0)',
+            'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          },
+        });
+      }
+    } catch {
+      return hop > 0 ? currentUrl.toString() : null;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    response.body?.cancel().catch(() => {});
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) break;
+      try {
+        const nextUrl = new URL(location, currentUrl).toString();
+        currentUrl = await assertSafePublicUrl(nextUrl);
+        continue;
+      } catch {
+        break;
+      }
+    }
+    break;
+  }
+
+  return currentUrl.toString();
+}
+
 export async function safeFetchPublicUrl(rawUrl: string): Promise<FetchPublicUrlResult> {
   let currentUrl = await assertSafePublicUrl(rawUrl);
   let redirects = 0;
   let response: Response | null = null;
 
-  while (redirects <= 3) {
+  while (redirects <= 5) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10000);
     try {
@@ -181,6 +239,7 @@ export async function safeFetchPublicUrl(rawUrl: string): Promise<FetchPublicUrl
     }
 
     if (response.status >= 300 && response.status < 400) {
+      response.body?.cancel().catch(() => {});
       const location = response.headers.get('location');
       if (!location) break;
       const nextUrl = new URL(location, currentUrl).toString();

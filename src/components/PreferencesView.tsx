@@ -103,15 +103,27 @@ export function PreferencesView({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
     setSavedNotice(false);
     setSaveError(null);
+
+    const parsedMinPayout = minPayout.trim() === '' ? 0 : Number(minPayout);
+    if (!Number.isFinite(parsedMinPayout) || parsedMinPayout < 0) {
+      setSaveError('Minimum payout ($/1K) must be a non-negative number.');
+      return;
+    }
+    const parsedInterval = Number(recurringInterval || '60');
+    if (!Number.isFinite(parsedInterval) || parsedInterval < 5 || parsedInterval > 10080) {
+      setSaveError('Auto-refresh interval must be between 5 and 10,080 minutes.');
+      return;
+    }
+
+    setSaving(true);
     try {
       const nextPrefs: Omit<UserPreferences, 'userId' | 'updatedAt'> = {
         preferredNiches,
         customNiches,
         preferredPlatforms,
-        minPayout: Math.max(0, Number(minPayout) || 0),
+        minPayout: Math.min(1000000, parsedMinPayout),
         preferredCampaignTypes,
         difficultyTolerance,
         preferredDuration: preferredDuration.trim() || '15s - 60s',
@@ -119,7 +131,7 @@ export function PreferencesView({
         preferredSources,
         scoringWeights: weights,
         recurringScheduleEnabled: recurringEnabled,
-        recurringIntervalMinutes: Math.max(5, Math.min(10080, Math.round(Number(recurringInterval) || 60))),
+        recurringIntervalMinutes: Math.max(5, Math.min(10080, Math.round(parsedInterval))),
       };
 
       await saveUserPreferences(uid, nextPrefs);

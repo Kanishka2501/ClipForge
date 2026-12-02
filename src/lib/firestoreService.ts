@@ -304,6 +304,14 @@ export async function updateDiscoveredVerification(
   }
 }
 
+export async function deleteDiscoveredCampaign(campaignId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'discoveredCampaigns', campaignId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `discoveredCampaigns/${campaignId}`);
+  }
+}
+
 // --- Saved Campaigns (Private Workspace) ---
 
 export function subscribeSavedCampaigns(
@@ -470,6 +478,37 @@ export async function deleteSavedCampaign(savedId: string): Promise<void> {
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `savedCampaigns/${savedId}`);
   }
+}
+
+export async function deleteCampaignAnalysis(analysisId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'campaignAnalyses', analysisId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `campaignAnalyses/${analysisId}`);
+  }
+}
+
+export async function deleteSavedCampaignWithCascade(
+  savedId: string,
+  related: {
+    analyses: Pick<CampaignAnalysis, 'id' | 'savedCampaignId'>[];
+    submissions: Pick<CampaignSubmission, 'id' | 'savedCampaignId'>[];
+    clipPerformance: Pick<ClipPerformance, 'id' | 'savedCampaignId'>[];
+    earnings: Pick<EarningRecord, 'id' | 'savedCampaignId'>[];
+  },
+): Promise<void> {
+  const linkedPerfs = related.clipPerformance.filter((p) => p.savedCampaignId === savedId);
+  const linkedEarnings = related.earnings.filter((e) => e.savedCampaignId === savedId);
+  const linkedSubs = related.submissions.filter((s) => s.savedCampaignId === savedId);
+  const linkedAnalyses = related.analyses.filter((a) => a.savedCampaignId === savedId);
+
+  await Promise.all([
+    ...linkedPerfs.map((p) => deleteClipPerformance(p.id)),
+    ...linkedEarnings.map((e) => deleteEarningRecord(e.id)),
+    ...linkedSubs.map((s) => deleteSubmission(s.id)),
+    ...linkedAnalyses.map((a) => deleteCampaignAnalysis(a.id)),
+  ]);
+  await deleteSavedCampaign(savedId);
 }
 
 // --- Campaign Analyses ---
@@ -771,6 +810,42 @@ export async function updateEarningPaymentStatus(
       paymentDate: clipStr(paymentDate, 40),
       updatedAt: serverTimestamp(),
     });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `earnings/${earningId}`);
+  }
+}
+
+export async function updateEarningViews(earningId: string, views: number): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'earnings', earningId), {
+      views: Math.max(0, Math.round(Number(views) || 0)),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `earnings/${earningId}`);
+  }
+}
+
+export async function updateEarningRecord(
+  earningId: string,
+  updates: Partial<
+    Pick<
+      EarningRecord,
+      'clipTitle' | 'platform' | 'views' | 'amount' | 'paymentStatus' | 'submissionDate' | 'paymentDate' | 'notes'
+    >
+  >,
+): Promise<void> {
+  try {
+    const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.clipTitle !== undefined) clean.clipTitle = clipStr(updates.clipTitle, 200, 'Submitted Clip');
+    if (updates.platform !== undefined) clean.platform = clipStr(updates.platform, 50, 'TikTok');
+    if (updates.views !== undefined) clean.views = Math.max(0, Math.round(Number(updates.views) || 0));
+    if (updates.amount !== undefined) clean.amount = Math.max(0, Number(updates.amount) || 0);
+    if (updates.paymentStatus !== undefined) clean.paymentStatus = updates.paymentStatus;
+    if (updates.submissionDate !== undefined) clean.submissionDate = clipStr(updates.submissionDate, 40);
+    if (updates.paymentDate !== undefined) clean.paymentDate = clipStr(updates.paymentDate, 40);
+    if (updates.notes !== undefined) clean.notes = clipStr(updates.notes, 1000);
+    await updateDoc(doc(db, 'earnings', earningId), clean);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `earnings/${earningId}`);
   }

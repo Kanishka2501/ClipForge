@@ -15,6 +15,7 @@ import {
   type CampaignSubmission,
   type ClipPerformance,
   type DifficultyLevel,
+  type EarningRecord,
   type SavedCampaign,
   type UserPreferences,
 } from '../types/clipforge';
@@ -22,10 +23,11 @@ import {
   createNotification,
   createSubmission,
   deleteClipPerformance,
-  deleteSavedCampaign,
+  deleteSavedCampaignWithCascade,
   deleteSubmission,
   recordClipViews,
   updateClipPerformanceViews,
+  updateEarningViews,
   updateSavedCampaignDetails,
   updateSavedCampaignStatus,
   updateSubmissionStatus,
@@ -45,14 +47,29 @@ interface CampaignDetailModalProps {
   uid: string;
   campaign: SavedCampaign;
   analysis?: CampaignAnalysis | null;
+  analyses: CampaignAnalysis[];
   submissions: CampaignSubmission[];
   clipPerformance: ClipPerformance[];
+  earnings: EarningRecord[];
   preferences: UserPreferences;
   onClose: () => void;
   onAnalyzeInImporter: (url: string, name: string, creator: string) => void;
 }
 
-const parseOptionalNonNegative = (raw: string): number | null => {
+const parseOptionalNonNegativeStrict = (
+  raw: string,
+  fieldLabel: string,
+): { value: number | null; error?: string } => {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null };
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) {
+    return { value: null, error: `${fieldLabel} must be a non-negative number.` };
+  }
+  return { value: num };
+};
+
+const safeParseOptionalNonNegative = (raw: string): number | null => {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const num = Number(trimmed);
@@ -64,8 +81,10 @@ export function CampaignDetailModal({
   uid,
   campaign,
   analysis,
+  analyses,
   submissions,
   clipPerformance,
+  earnings,
   preferences,
   onClose,
   onAnalyzeInImporter,
@@ -99,8 +118,10 @@ export function CampaignDetailModal({
   const [clipTitle, setClipTitle] = useState('');
   const [clipUrl, setClipUrl] = useState('');
   const [clipPlatform, setClipPlatform] = useState(campaign.platforms[0] || 'TikTok');
+  const [clipSubmissionDate, setClipSubmissionDate] = useState(new Date().toISOString().slice(0, 10));
   const [submittingClip, setSubmittingClip] = useState(false);
   const [viewDrafts, setViewDrafts] = useState<Record<string, string>>({});
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
     setCampaignName(campaign.campaignName);
@@ -116,8 +137,10 @@ export function CampaignDetailModal({
     setClipTitle('');
     setClipUrl('');
     setClipPlatform(campaign.platforms[0] || 'TikTok');
+    setClipSubmissionDate(new Date().toISOString().slice(0, 10));
     setSubmittingClip(false);
     setViewDrafts({});
+    setConfirmDelete(false);
     setSaveError(null);
     setSaveSuccess(null);
   }, [campaign.id]);
@@ -127,10 +150,10 @@ export function CampaignDetailModal({
 
   const liveMatchReport = evaluateCampaignMatch(
     {
-      payoutPer1k: parseOptionalNonNegative(payoutPer1k),
-      flatPayout: parseOptionalNonNegative(flatPayout),
-      totalBudget: parseOptionalNonNegative(totalBudget),
-      remainingBudget: parseOptionalNonNegative(remainingBudget),
+      payoutPer1k: safeParseOptionalNonNegative(payoutPer1k),
+      flatPayout: safeParseOptionalNonNegative(flatPayout),
+      totalBudget: safeParseOptionalNonNegative(totalBudget),
+      remainingBudget: safeParseOptionalNonNegative(remainingBudget),
       deadline,
       difficultyLevel,
       niches: campaign.niches,
@@ -156,14 +179,24 @@ export function CampaignDetailModal({
       return;
     }
 
+    const rPayout = parseOptionalNonNegativeStrict(payoutPer1k, 'Payout / 1K');
+    const rFlat = parseOptionalNonNegativeStrict(flatPayout, 'Flat Bonus');
+    const rTotal = parseOptionalNonNegativeStrict(totalBudget, 'Total Budget');
+    const rRem = parseOptionalNonNegativeStrict(remainingBudget, 'Remaining Budget');
+    const validationErr = rPayout.error || rFlat.error || rTotal.error || rRem.error;
+    if (validationErr) {
+      setSaveError(validationErr);
+      return;
+    }
+
     setSaveError(null);
     setSaveSuccess(null);
     setSaving(true);
     try {
-      const nextPayoutPer1k = parseOptionalNonNegative(payoutPer1k);
-      const nextFlatPayout = parseOptionalNonNegative(flatPayout);
-      const nextTotalBudget = parseOptionalNonNegative(totalBudget);
-      const nextRemainingBudget = parseOptionalNonNegative(remainingBudget);
+      const nextPayoutPer1k = rPayout.value;
+      const nextFlatPayout = rFlat.value;
+      const nextTotalBudget = rTotal.value;
+      const nextRemainingBudget = rRem.value;
       const nextDeadline = deadline.trim() || 'Not specified';
 
       const recomputedScores = computeMatchScores(
@@ -209,13 +242,23 @@ export function CampaignDetailModal({
     if (!target) return;
     setVerifying(true);
     setSaveError(null);
+    setSaveSuccess(null);
     try {
       const res = await verifyCampaignLink(target);
+      const resolvedUrl = res.finalUrl ? sanitizeHref(res.finalUrl) : null;
       await updateSavedCampaignDetails(campaign.id, {
         verificationStatus: res.verificationStatus,
         lastCheckedAt: res.lastCheckedAt,
+        ...(resolvedUrl && resolvedUrl !== campaign.originalUrl ? { originalUrl: resolvedUrl } : {}),
       });
-      setSaveSuccess(`Link checked: ${res.verificationStatus}`);
+      if (resolvedUrl && resolvedUrl !== originalUrl) {
+        setOriginalUrl(resolvedUrl);
+      }
+      setSaveSuccess(
+        res.reason
+          ? `Link checked: ${res.verificationStatus} (${res.reason})`
+          : `Link checked: ${res.verificationStatus}`,
+      );
     } catch (err) {
       setSaveError(extractReadableFirestoreError(err, 'Could not verify campaign link.'));
     } finally {
@@ -241,7 +284,7 @@ export function CampaignDetailModal({
         clipTitle: clipTitle.trim(),
         clipUrl: trimmedClipUrl,
         platform: clipPlatform,
-        submissionDate: new Date().toISOString().slice(0, 10),
+        submissionDate: clipSubmissionDate || new Date().toISOString().slice(0, 10),
         approvalStatus: 'Submitted',
         notes: '',
       });
@@ -266,15 +309,21 @@ export function CampaignDetailModal({
 
   const handleUpdateClipViews = async (sub: CampaignSubmission) => {
     setSaveError(null);
+    setSaveSuccess(null);
+    const existingPerf = clipPerformance.find((p) => p.submissionId === sub.id);
+    const raw =
+      viewDrafts[sub.id] !== undefined
+        ? viewDrafts[sub.id]
+        : existingPerf
+          ? String(existingPerf.views)
+          : '0';
+    const rawNum = Number(raw);
+    if (!Number.isFinite(rawNum) || rawNum < 0) {
+      setSaveError('Clip views must be a non-negative number.');
+      return;
+    }
     try {
-      const existingPerf = clipPerformance.find((p) => p.submissionId === sub.id);
-      const raw =
-        viewDrafts[sub.id] !== undefined
-          ? viewDrafts[sub.id]
-          : existingPerf
-            ? String(existingPerf.views)
-            : '0';
-      const parsedViews = Math.max(0, Math.round(Number(raw) || 0));
+      const parsedViews = Math.max(0, Math.round(rawNum));
       const today = new Date().toISOString().slice(0, 10);
       if (existingPerf) {
         await updateClipPerformanceViews(existingPerf.id, parsedViews, today);
@@ -289,6 +338,13 @@ export function CampaignDetailModal({
           recordedDate: today,
         });
       }
+      const linkedEarnings = earnings.filter((er) => er.submissionId === sub.id);
+      await Promise.all(linkedEarnings.map((er) => updateEarningViews(er.id, parsedViews)));
+      setViewDrafts((prev) => {
+        const next = { ...prev };
+        delete next[sub.id];
+        return next;
+      });
       setSaveSuccess(`Updated views for "${sub.clipTitle}" (${parsedViews.toLocaleString()}).`);
     } catch (err) {
       setSaveError(extractReadableFirestoreError(err, 'Failed to update clip views.'));
@@ -309,7 +365,12 @@ export function CampaignDetailModal({
   const handleDelete = async () => {
     setSaveError(null);
     try {
-      await deleteSavedCampaign(campaign.id);
+      await deleteSavedCampaignWithCascade(campaign.id, {
+        analyses,
+        submissions,
+        clipPerformance,
+        earnings,
+      });
       onClose();
     } catch (err) {
       setSaveError(extractReadableFirestoreError(err, 'Failed to delete campaign.'));
@@ -589,14 +650,33 @@ export function CampaignDetailModal({
               </div>
 
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleDelete}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-950/40"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete</span>
-                </button>
+                {confirmDelete ? (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete()}
+                      className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-rose-600 hover:bg-rose-500 text-white"
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="px-2.5 py-1.5 text-xs rounded-lg bg-white/[0.06] text-slate-300 hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-950/40"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleSaveChanges}
@@ -621,14 +701,14 @@ export function CampaignDetailModal({
                 value={clipTitle}
                 onChange={(e) => setClipTitle(e.target.value)}
                 placeholder="Clip title / hook..."
-                className="sm:col-span-4 px-3 py-2 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-white"
+                className="sm:col-span-3 px-3 py-2 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-white"
               />
               <input
                 type="url"
                 value={clipUrl}
                 onChange={(e) => setClipUrl(e.target.value)}
                 placeholder="Published clip link (optional)..."
-                className="sm:col-span-4 px-3 py-2 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-white"
+                className="sm:col-span-3 px-3 py-2 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-white"
               />
               <select
                 value={clipPlatform}
@@ -641,6 +721,13 @@ export function CampaignDetailModal({
                   </option>
                 ))}
               </select>
+              <input
+                type="date"
+                value={clipSubmissionDate}
+                onChange={(e) => setClipSubmissionDate(e.target.value)}
+                aria-label="Clip submission date"
+                className="sm:col-span-2 px-2.5 py-2 text-xs font-mono bg-[#080A0F] border border-white/10 rounded-lg text-white"
+              />
               <button
                 type="submit"
                 disabled={submittingClip || !clipTitle.trim()}

@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import type { GenerateContentResponse } from '@google/genai';
+import { resolvePublicRedirectUrl } from './urlFetcher.ts';
 
 let cachedAi: GoogleGenAI | null = null;
 
@@ -21,6 +22,22 @@ function getAiClient(): GoogleGenAI {
     });
   }
   return cachedAi;
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, operation: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`DEADLINE_EXCEEDED: ${operation} timed out after ${Math.round(timeoutMs / 1000)}s.`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
@@ -143,6 +160,37 @@ export function buildDiscoveryQueries(input: DiscoveryQueryInput): string[] {
   return Array.from(new Set(queries)).slice(0, 6);
 }
 
+function isGroundingProxyUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    return (
+      host === 'vertexaisearch.cloud.google.com' ||
+      (host === 'google.com' && parsed.pathname === '/url')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractDomainFromTitle(title: string | undefined): string | null {
+  if (!title) return null;
+  const trimmed = title.trim().toLowerCase().replace(/^www\./, '');
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(trimmed) && trimmed !== 'vertexaisearch.cloud.google.com') {
+    return trimmed;
+  }
+  return null;
+}
+
+function sanitizeDiscoveryLabel(value: string, fallback: string): string {
+  const clean = value.trim();
+  if (!clean) return fallback;
+  if (clean.toLowerCase().includes('vertexaisearch.cloud.google.com')) {
+    return fallback;
+  }
+  return clean;
+}
+
 function isUrlGroundedByChunks(
   candidateUrl: string,
   groundedUrls: Set<string>,
@@ -157,6 +205,9 @@ function isUrlGroundedByChunks(
       return true;
     }
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (!host || host === 'vertexaisearch.cloud.google.com') {
+      return false;
+    }
     return groundedHosts.has(host);
   } catch {
     return false;
@@ -214,30 +265,69 @@ Return ONLY valid JSON matching this structure:
 }`;
 
   const response: GenerateContentResponse = await withRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    }),
+    withTimeout(
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          tools: [{ googleSearch: {} }],
+        },
+      }),
+      45_000,
+      'Campaign discovery search',
+    ),
   );
 
   const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
   const groundedUrls = new Set<string>();
   const groundedHosts = new Set<string>();
+  const chunkRedirectMap = new Map<
+    string,
+    { resolvedUrl: string; resolvedHost: string | null; title: string }
+  >();
 
-  for (const chunk of chunks) {
-    if (chunk.web?.uri) {
-      groundedUrls.add(chunk.web.uri);
+  const webChunks = chunks
+    .filter((chunk): chunk is { web: { uri: string; title?: string } } => Boolean(chunk.web?.uri))
+    .slice(0, 15);
+
+  await Promise.all(
+    webChunks.map(async (chunk) => {
+      const rawUri = chunk.web.uri;
+      const title = (chunk.web.title || '').trim();
+      groundedUrls.add(rawUri);
+
+      const titleDomain = extractDomainFromTitle(title);
+      if (titleDomain) {
+        groundedHosts.add(titleDomain);
+      }
+
+      let resolvedUrl = rawUri;
+      if (isGroundingProxyUrl(rawUri)) {
+        const dest = await resolvePublicRedirectUrl(rawUri);
+        if (dest) {
+          resolvedUrl = dest;
+          groundedUrls.add(dest);
+        }
+      }
+
+      let resolvedHost: string | null = null;
       try {
-        const host = new URL(chunk.web.uri).hostname.toLowerCase().replace(/^www\./, '');
-        groundedHosts.add(host);
+        const host = new URL(resolvedUrl).hostname.toLowerCase().replace(/^www\./, '');
+        if (host && host !== 'vertexaisearch.cloud.google.com') {
+          resolvedHost = host;
+          groundedHosts.add(host);
+        }
       } catch {
         // ignore malformed chunk uri
       }
-    }
-  }
+
+      chunkRedirectMap.set(rawUri, {
+        resolvedUrl,
+        resolvedHost: resolvedHost || titleDomain,
+        title,
+      });
+    }),
+  );
 
   // Never allow ungrounded listings when Google Search returned zero web grounding chunks
   if (groundedUrls.size === 0) {
@@ -257,34 +347,55 @@ Return ONLY valid JSON matching this structure:
       parsedLeads = parsed.leads
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
         .map((item) => {
-          const url = typeof item.originalUrl === 'string' ? item.originalUrl.trim() : '';
+          const rawUrl = typeof item.originalUrl === 'string' ? item.originalUrl.trim() : '';
+          const mappedChunk = chunkRedirectMap.get(rawUrl);
+          const url = mappedChunk?.resolvedUrl || rawUrl;
+
+          let hostFallback = 'Web Search';
+          try {
+            const parsedHost = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+            if (parsedHost && parsedHost !== 'vertexaisearch.cloud.google.com') {
+              hostFallback = parsedHost;
+            }
+          } catch {
+            // keep fallback
+          }
+
+          const cleanSource = sanitizeDiscoveryLabel(
+            typeof item.sourceName === 'string' ? item.sourceName : '',
+            mappedChunk?.resolvedHost || hostFallback,
+          ).slice(0, 120);
+
+          const cleanCreator = sanitizeDiscoveryLabel(
+            typeof item.creatorOrBrand === 'string' ? item.creatorOrBrand : '',
+            mappedChunk?.resolvedHost || 'Unknown Creator',
+          ).slice(0, 150);
+
           return {
             campaignName:
               typeof item.campaignName === 'string' && item.campaignName.trim()
                 ? item.campaignName.trim().slice(0, 200)
-                : 'Untitled Lead',
-            creatorOrBrand:
-              typeof item.creatorOrBrand === 'string' && item.creatorOrBrand.trim()
-                ? item.creatorOrBrand.trim().slice(0, 150)
-                : 'Unknown Creator',
-            sourceName:
-              typeof item.sourceName === 'string' && item.sourceName.trim()
-                ? item.sourceName.trim().slice(0, 120)
-                : 'Web Search',
+                : mappedChunk?.title || 'Untitled Lead',
+            creatorOrBrand: cleanCreator,
+            sourceName: cleanSource,
             originalUrl: url,
             niches: Array.isArray(item.niches)
-              ? item.niches.filter((x): x is string => typeof x === 'string').slice(0, 10)
+              ? item.niches.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 10)
               : [],
             payoutSummary:
               typeof item.payoutSummary === 'string' && item.payoutSummary.trim()
                 ? item.payoutSummary.trim().slice(0, 180)
                 : 'Not specified in search snippet',
             verifiedPayoutPer1k:
-              typeof item.verifiedPayoutPer1k === 'number' && Number.isFinite(item.verifiedPayoutPer1k)
+              typeof item.verifiedPayoutPer1k === 'number' &&
+              Number.isFinite(item.verifiedPayoutPer1k) &&
+              item.verifiedPayoutPer1k >= 0
                 ? item.verifiedPayoutPer1k
                 : null,
             supportedPlatforms: Array.isArray(item.supportedPlatforms)
-              ? item.supportedPlatforms.filter((x): x is string => typeof x === 'string').slice(0, 8)
+              ? item.supportedPlatforms
+                  .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+                  .slice(0, 8)
               : [],
             campaignType:
               typeof item.campaignType === 'string' && item.campaignType.trim()
@@ -307,30 +418,38 @@ Return ONLY valid JSON matching this structure:
   }
 
   // Fallback to grounded web chunks directly as strictly labeled unverified leads if JSON parsing yielded none
-  if (parsedLeads.length === 0 && chunks.length > 0) {
-    for (const chunk of chunks.slice(0, 8)) {
-      if (chunk.web?.uri) {
-        let host = 'Web Search';
-        try {
-          host = new URL(chunk.web.uri).hostname.replace(/^www\./, '');
-        } catch {
-          continue;
-        }
-        parsedLeads.push({
-          campaignName: (chunk.web.title || 'Public Web Result').slice(0, 200),
-          creatorOrBrand: host.slice(0, 150),
-          sourceName: host.slice(0, 120),
-          originalUrl: chunk.web.uri,
-          niches: input.niches.slice(0, 3),
-          payoutSummary: 'Not specified in search snippet',
-          verifiedPayoutPer1k: null,
-          supportedPlatforms: input.platforms.slice(0, 3),
-          campaignType: 'Not specified',
-          deadline: 'Not specified',
-          snippet:
-            'Returned from Google Search grounding. Open or import the source page to verify full campaign terms.',
-        });
-      }
+  if (parsedLeads.length === 0 && webChunks.length > 0) {
+    const seenFallbackUrls = new Set<string>();
+    for (const chunk of webChunks) {
+      const info = chunkRedirectMap.get(chunk.web.uri);
+      const targetUrl = info?.resolvedUrl || chunk.web.uri;
+      if (seenFallbackUrls.has(targetUrl)) continue;
+      seenFallbackUrls.add(targetUrl);
+
+      const cleanTitle = (chunk.web.title || '').trim();
+      const sourceLabel =
+        info?.resolvedHost ||
+        extractDomainFromTitle(cleanTitle) ||
+        (cleanTitle && !cleanTitle.toLowerCase().includes('vertexaisearch') ? cleanTitle : 'Public Web Source');
+
+      parsedLeads.push({
+        campaignName: (cleanTitle && !cleanTitle.toLowerCase().includes('vertexaisearch')
+          ? cleanTitle
+          : `${sourceLabel} Clipping Opportunity`
+        ).slice(0, 200),
+        creatorOrBrand: sourceLabel.slice(0, 150),
+        sourceName: sourceLabel.slice(0, 120),
+        originalUrl: targetUrl,
+        niches: input.niches.slice(0, 3),
+        payoutSummary: 'Not specified in search snippet',
+        verifiedPayoutPer1k: null,
+        supportedPlatforms: input.platforms.slice(0, 3),
+        campaignType: 'Not specified',
+        deadline: 'Not specified',
+        snippet:
+          'Returned from Google Search grounding. Open or import the source page to verify full campaign terms.',
+      });
+      if (parsedLeads.length >= 8) break;
     }
   }
 
@@ -376,11 +495,19 @@ export async function runGroundedCampaignDiscovery(
   }
 
   const allLeads: DiscoveredLeadRaw[] = [];
+  const seenUrls = new Set<string>();
   const allGroundedUrls = new Set<string>();
   let fallbackChunkSum = 0;
 
   for (const res of successful) {
-    allLeads.push(...res.leads);
+    for (const lead of res.leads) {
+      const normalizedUrl = lead.originalUrl.trim().replace(/\/+$/, '').toLowerCase();
+      if (normalizedUrl && seenUrls.has(normalizedUrl)) {
+        continue;
+      }
+      if (normalizedUrl) seenUrls.add(normalizedUrl);
+      allLeads.push(lead);
+    }
     res.groundedUrls.forEach((u) => allGroundedUrls.add(u));
     fallbackChunkSum += res.chunksCount;
   }
@@ -1017,12 +1144,13 @@ STRICT INTEGRITY & EPISTEMIC RULES:
   parts.push({ text: contextLines });
 
   const response: GenerateContentResponse = await withRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: { parts },
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
+    withTimeout(
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: { parts },
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
           properties: {
@@ -1193,6 +1321,9 @@ STRICT INTEGRITY & EPISTEMIC RULES:
         },
       },
     }),
+    55_000,
+    'Campaign rule analysis',
+  ),
   );
 
   const jsonText = extractJsonBlock(response.text || '{}');
@@ -1243,22 +1374,26 @@ Rules:
 - Explain clearly which opportunity appears most worthwhile right now and why, plus key caveats or missing info to verify first.`;
 
   const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            recommendedCampaignName: { type: Type.STRING },
-            rationale: { type: Type.STRING },
-            caveats: { type: Type.STRING },
+    withTimeout(
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              recommendedCampaignName: { type: Type.STRING },
+              rationale: { type: Type.STRING },
+              caveats: { type: Type.STRING },
+            },
+            required: ['recommendedCampaignName', 'rationale', 'caveats'],
           },
-          required: ['recommendedCampaignName', 'rationale', 'caveats'],
         },
-      },
-    }),
+      }),
+      35_000,
+      'Comparison recommendation',
+    ),
   );
 
   const jsonText = extractJsonBlock(response.text || '{}');

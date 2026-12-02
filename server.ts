@@ -3,6 +3,7 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { safeFetchPublicUrl } from './server/urlFetcher.ts';
@@ -16,18 +17,38 @@ interface AuthenticatedRequest extends Request {
   uid?: string;
 }
 
-function initFirebaseAdmin(): void {
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  if (!fs.existsSync(configPath)) {
-    return;
+function resolveFirebaseProjectId(): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'firebase-applet-config.json'),
+  ];
+  for (const configPath of candidates) {
+    if (!fs.existsSync(configPath)) continue;
+    try {
+      const raw = fs.readFileSync(configPath, 'utf-8');
+      const config = JSON.parse(raw) as { projectId?: string };
+      if (config.projectId && config.projectId !== 'remixed-project-id') {
+        return config.projectId;
+      }
+    } catch {
+      // try next candidate
+    }
   }
-  const raw = fs.readFileSync(configPath, 'utf-8');
-  const config = JSON.parse(raw) as { projectId?: string };
-  if (!config.projectId || config.projectId === 'remixed-project-id') {
+  const envProj =
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.GOOGLE_CLOUD_PROJECT ||
+    process.env.GCLOUD_PROJECT ||
+    '';
+  return envProj.trim() || null;
+}
+
+function initFirebaseAdmin(): void {
+  const projectId = resolveFirebaseProjectId();
+  if (!projectId) {
     return;
   }
   if (!getApps().length) {
-    initializeApp({ projectId: config.projectId });
+    initializeApp({ projectId });
   }
 }
 
@@ -122,12 +143,32 @@ function buildCreatorCampaignSlug(creatorOrBrand: string, campaignName: string):
   return `text:${slug}`.slice(0, 220);
 }
 
+function isSpecificCreatorCampaignSlug(slugKey: string): boolean {
+  if (!slugKey || slugKey.length < 16) return false;
+  const genericTokens = [
+    'unknown-creator',
+    'untitled-lead',
+    'untitled-campaign',
+    'public-web-result',
+    'public-web-source',
+    'web-search',
+    'vertexaisearch',
+  ];
+  return !genericTokens.some((tok) => slugKey.includes(tok));
+}
+
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
     return {
       status: 403,
-      message: 'Gemini API key permission issue. Please check GEMINI_API_KEY in Settings > Secrets.',
+      message: 'Gemini API key permission issue. Please check GEMINI_API_KEY in server environment variables.',
+    };
+  }
+  if (msg.includes('DEADLINE_EXCEEDED') || msg.includes('timed out')) {
+    return {
+      status: 504,
+      message: 'The AI analysis request timed out. Please try again or shorten the input.',
     };
   }
   if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
@@ -142,7 +183,8 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
   return { status: 500, message: msg || 'Internal server error' };
 }
 
-async function startServer() {
+export function createApiApp() {
+  initFirebaseAdmin();
   const app = express();
   app.set('trust proxy', 1);
   app.use((_req, res, next) => {
@@ -151,6 +193,22 @@ async function startServer() {
     next();
   });
   app.use(express.json({ limit: '20mb' }));
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ error: 'Malformed JSON request body.' });
+      return;
+    }
+    if (
+      err &&
+      typeof err === 'object' &&
+      'type' in err &&
+      (err as { type?: string }).type === 'entity.too.large'
+    ) {
+      res.status(413).json({ error: 'Request payload exceeds the 20MB upload limit.' });
+      return;
+    }
+    next(err);
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'clipforge-api', timestamp: new Date().toISOString() });
@@ -271,7 +329,7 @@ async function startServer() {
       const candidateLeads: Array<Record<string, unknown>> = [];
       let duplicatesFilteredCount = 0;
 
-      // First-pass deduplication by normalized URL key + creator/campaign slug
+      // First-pass deduplication by normalized URL key + specific creator/campaign slug
       const seenBatchKeys = new Set<string>();
       const seenBatchSlugs = new Set<string>();
 
@@ -282,18 +340,19 @@ async function startServer() {
           lead.campaignName,
         );
         const slugKey = buildCreatorCampaignSlug(lead.creatorOrBrand, lead.campaignName);
+        const specificSlug = isSpecificCreatorCampaignSlug(slugKey);
 
         if (
           existingDedupKeys.has(dedupKey) ||
           seenBatchKeys.has(dedupKey) ||
-          (slugKey.length > 8 && (existingSlugs.has(slugKey) || seenBatchSlugs.has(slugKey)))
+          (specificSlug && (existingSlugs.has(slugKey) || seenBatchSlugs.has(slugKey)))
         ) {
           duplicatesFilteredCount += 1;
           continue;
         }
 
         seenBatchKeys.add(dedupKey);
-        if (slugKey.length > 8) seenBatchSlugs.add(slugKey);
+        if (specificSlug) seenBatchSlugs.add(slugKey);
 
         candidateLeads.push({
           ...lead,
@@ -304,9 +363,9 @@ async function startServer() {
         });
       }
 
-      // Lightweight reachability verification for up to 6 top leads & resolve grounding redirects
+      // Lightweight reachability verification for up to 10 top leads & resolve redirects
       await Promise.all(
-        candidateLeads.slice(0, 6).map(async (lead) => {
+        candidateLeads.slice(0, 10).map(async (lead) => {
           try {
             const check = await safeFetchPublicUrl(String(lead.originalUrl));
             if (check.finalUrl && check.finalUrl !== lead.originalUrl) {
@@ -316,6 +375,28 @@ async function startServer() {
                 String(lead.creatorOrBrand),
                 String(lead.campaignName),
               );
+              try {
+                const resolvedHost = new URL(check.finalUrl).hostname
+                  .toLowerCase()
+                  .replace(/^www\./, '');
+                if (resolvedHost) {
+                  const curSource = String(lead.sourceName || '').toLowerCase();
+                  if (
+                    !curSource ||
+                    curSource === 'web search' ||
+                    curSource === 'public web source' ||
+                    curSource.includes('vertexaisearch')
+                  ) {
+                    lead.sourceName = resolvedHost;
+                  }
+                  const curCreator = String(lead.creatorOrBrand || '').toLowerCase();
+                  if (curCreator.includes('vertexaisearch')) {
+                    lead.creatorOrBrand = resolvedHost;
+                  }
+                }
+              } catch {
+                // ignore host parse issues
+              }
             }
             if (check.accessible) {
               lead.verificationStatus =
@@ -326,11 +407,8 @@ async function startServer() {
                     : 'Source accessible';
             } else if (check.statusCode === 404 || check.statusCode === 410) {
               lead.verificationStatus = 'Unavailable';
-            } else if (check.statusCode === 401 || check.statusCode === 403 || check.reason) {
+            } else {
               lead.verificationStatus = 'Unverified lead';
-              if (check.reason && !String(lead.snippet).includes('manual')) {
-                lead.snippet = `${String(lead.snippet)} (${check.reason})`.slice(0, 1000);
-              }
             }
             lead.lastCheckedAt = new Date().toISOString();
           } catch {
@@ -478,6 +556,13 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+const apiApp = createApiApp();
+export default apiApp;
+
+export async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(process.cwd(), 'dist');
 
@@ -487,21 +572,27 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    apiApp.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    apiApp.use(express.static(distDir));
+    apiApp.get('/{*splat}', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
   const PORT = Number(process.env.PORT) || 3000;
-  app.listen(PORT, '0.0.0.0', () => {
+  return apiApp.listen(PORT, '0.0.0.0', () => {
     console.log(`CLIPFORGE server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start CLIPFORGE server:', err);
-  process.exit(1);
-});
+const isEntryPoint =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntryPoint && process.env.VERCEL !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start CLIPFORGE server:', err);
+    process.exit(1);
+  });
+}

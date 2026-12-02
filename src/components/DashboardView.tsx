@@ -20,9 +20,12 @@ import type {
   UserPreferences,
 } from '../types/clipforge';
 import {
+  buildDedupKey,
+  computeUniqueTotalViews,
   evaluateCampaignMatch,
   formatCompactNumber,
   formatCurrency,
+  parseDeadlineTimestamp,
   sanitizeHref,
 } from '../utils/scoring';
 
@@ -66,14 +69,15 @@ export function DashboardView({
   const activeStatuses = new Set(['Ready to Start', 'In Progress', 'Submitted', 'Under Review']);
   const activeCampaigns = savedCampaigns.filter((c) => activeStatuses.has(c.status));
 
-  const newOpportunities = discoveredCampaigns.filter((d) => {
-    const isSaved = savedCampaigns.some((s) => s.dedupKey === d.dedupKey);
-    return !isSaved;
-  });
+  const savedKeySet = new Set(
+    savedCampaigns.flatMap((s) => [
+      s.dedupKey,
+      buildDedupKey(s.originalUrl, s.creatorOrBrand, s.campaignName),
+    ]),
+  );
+  const newOpportunities = discoveredCampaigns.filter((d) => !savedKeySet.has(d.dedupKey));
 
-  const totalViewsFromPerf = clipPerformance.reduce((sum, p) => sum + (p.views || 0), 0);
-  const totalViewsFromEarnings = earnings.reduce((sum, e) => sum + (e.views || 0), 0);
-  const totalViews = Math.max(totalViewsFromPerf, totalViewsFromEarnings);
+  const totalViews = computeUniqueTotalViews(clipPerformance, earnings);
 
   const totalEarnings = earnings
     .filter((e) => e.paymentStatus === 'Paid' || e.paymentStatus === 'Approved')
@@ -124,9 +128,14 @@ export function DashboardView({
     .filter((d) => matchesQuery(`${d.campaignName} ${d.creatorOrBrand} ${d.niches.join(' ')}`))
     .slice(0, 5);
 
+  const todayStartMs = Date.now() - 86_400_000;
   const upcomingDeadlines = filteredSaved
-    .filter((c) => c.deadline && c.deadline !== 'Not specified')
-    .sort((a, b) => a.deadline.localeCompare(b.deadline))
+    .filter((c) => {
+      if (c.status === 'Paid' || !c.deadline || c.deadline === 'Not specified') return false;
+      const ts = parseDeadlineTimestamp(c.deadline);
+      return ts !== null && ts >= todayStartMs;
+    })
+    .sort((a, b) => (parseDeadlineTimestamp(a.deadline) || 0) - (parseDeadlineTimestamp(b.deadline) || 0))
     .slice(0, 4);
 
   const limitedBudgets = filteredSaved

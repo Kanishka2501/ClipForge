@@ -13,6 +13,8 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Trash2,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_NICHES,
@@ -32,6 +34,7 @@ import {
   createNotification,
   createSavedCampaign,
   createSearchHistoryEntry,
+  deleteDiscoveredCampaign,
   saveDiscoveredCampaign,
   updateDiscoveredVerification,
 } from '../lib/firestoreService';
@@ -85,6 +88,7 @@ export function DiscoveryView({
   const [customNicheInput, setCustomNicheInput] = useState('');
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [lastRunSummary, setLastRunSummary] = useState<{
     queriesGenerated: string[];
     newCount: number;
@@ -95,8 +99,17 @@ export function DiscoveryView({
   const [showManualFallback, setShowManualFallback] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [localVerificationOverrides, setLocalVerificationOverrides] = useState<
-    Record<string, { status: DiscoveredCampaign['verificationStatus']; lastCheckedAt: string }>
+    Record<
+      string,
+      {
+        status: DiscoveredCampaign['verificationStatus'];
+        lastCheckedAt: string;
+        reason?: string;
+        finalUrl?: string;
+      }
+    >
   >({});
 
   // Manual lead fallback form
@@ -135,6 +148,22 @@ export function DiscoveryView({
     new Set([...DEFAULT_NICHES, ...(preferences.customNiches || []), ...selectedNiches]),
   );
 
+  const filterNicheOptions = Array.from(
+    new Set(
+      [...allNiches, ...discoveredCampaigns.flatMap((d) => d.niches || [])]
+        .map((n) => n.trim())
+        .filter(Boolean),
+    ),
+  ).sort((a, b) => a.localeCompare(b));
+
+  const filterPlatformOptions = Array.from(
+    new Set(
+      [...SUPPORTED_PLATFORMS, ...discoveredCampaigns.flatMap((d) => d.supportedPlatforms || [])]
+        .map((p) => p.trim())
+        .filter(Boolean),
+    ),
+  );
+
   const toggleNiche = (niche: string) => {
     setSelectedNiches((prev) =>
       prev.includes(niche) ? prev.filter((n) => n !== niche) : [...prev, niche],
@@ -144,15 +173,17 @@ export function DiscoveryView({
   const addCustomNiche = () => {
     const clean = customNicheInput.trim();
     if (!clean) return;
-    if (!selectedNiches.includes(clean)) {
+    if (!selectedNiches.some((n) => n.toLowerCase() === clean.toLowerCase())) {
       setSelectedNiches((prev) => [...prev, clean]);
     }
     setCustomNicheInput('');
   };
 
   const executeDiscovery = async (triggerType: 'manual' | 'scheduled' = 'manual') => {
+    if (searching) return;
     setSearching(true);
     setError(null);
+    setStatusBanner(null);
     try {
       const activeSources = sources
         .filter((s) => s.isActive)
@@ -166,9 +197,9 @@ export function DiscoveryView({
       );
       const existingSlugs = Array.from(
         new Set(
-          [...discoveredCampaigns, ...savedCampaigns].map((item) =>
-            buildDedupKey('', item.creatorOrBrand, item.campaignName),
-          ),
+          [...discoveredCampaigns, ...savedCampaigns]
+            .map((item) => buildDedupKey('', item.creatorOrBrand, item.campaignName))
+            .filter((slug) => slug && slug !== 'text:untitled'),
         ),
       );
 
@@ -186,30 +217,48 @@ export function DiscoveryView({
       });
 
       let savedCount = 0;
+      let failedSaves = 0;
+      let firstSaveError = '';
       const existingKeySet = new Set(existingKeys);
+
       for (const lead of response.leads) {
         if (!lead.originalUrl || existingKeySet.has(lead.dedupKey)) continue;
         existingKeySet.add(lead.dedupKey);
-        await saveDiscoveredCampaign(uid, lead);
-        savedCount += 1;
+        try {
+          await saveDiscoveredCampaign(uid, lead);
+          savedCount += 1;
+        } catch (saveErr) {
+          failedSaves += 1;
+          if (!firstSaveError) {
+            firstSaveError = saveErr instanceof Error ? saveErr.message : 'Failed to save lead.';
+          }
+        }
       }
 
-      await createSearchHistoryEntry(uid, {
-        keywords,
-        niches: selectedNiches,
-        queriesGenerated: response.queriesGenerated,
-        resultCount: response.leads.length + response.duplicatesFilteredCount,
-        newDiscoveriesCount: savedCount,
-        triggerType,
-      });
+      try {
+        await createSearchHistoryEntry(uid, {
+          keywords,
+          niches: selectedNiches,
+          queriesGenerated: response.queriesGenerated,
+          resultCount: response.leads.length + response.duplicatesFilteredCount,
+          newDiscoveriesCount: savedCount,
+          triggerType,
+        });
+      } catch (histErr) {
+        console.error('Could not record search history:', histErr);
+      }
 
       if (savedCount > 0) {
-        await createNotification(uid, {
-          title: `${savedCount} new campaign lead${savedCount === 1 ? '' : 's'} discovered`,
-          message: `Grounded search across ${selectedNiches.slice(0, 3).join(', ') || 'public web'} returned ${savedCount} unique lead${savedCount === 1 ? '' : 's'}.`,
-          type: 'discovery',
-          relatedCampaignId: '',
-        });
+        try {
+          await createNotification(uid, {
+            title: `${savedCount} new campaign lead${savedCount === 1 ? '' : 's'} discovered`,
+            message: `Grounded search across ${selectedNiches.slice(0, 3).join(', ') || 'public web'} returned ${savedCount} unique lead${savedCount === 1 ? '' : 's'}.`,
+            type: 'discovery',
+            relatedCampaignId: '',
+          });
+        } catch (notifErr) {
+          console.error('Could not create discovery notification:', notifErr);
+        }
       }
 
       setLastRunSummary({
@@ -219,7 +268,13 @@ export function DiscoveryView({
         groundingChunksCount: response.groundingChunksCount,
       });
 
-      if (savedCount === 0 && response.leads.length === 0) {
+      if (failedSaves > 0) {
+        setError(
+          `${failedSaves} discovered lead${failedSaves === 1 ? '' : 's'} could not be saved: ${firstSaveError}`,
+        );
+      }
+
+      if (savedCount === 0 && response.leads.length === 0 && response.duplicatesFilteredCount === 0) {
         setShowManualFallback(true);
       }
     } catch (err) {
@@ -233,6 +288,8 @@ export function DiscoveryView({
   const handleManualLeadAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setStatusBanner(null);
+
     const safeUrl = sanitizeHref(manualUrl);
     if (!safeUrl) {
       setError('Enter a valid public http:// or https:// campaign URL for manual fallback.');
@@ -245,28 +302,56 @@ export function DiscoveryView({
       return;
     }
 
-    const dedupKey = buildDedupKey(safeUrl, cleanCreator, cleanTitle);
-    if (discoveredCampaigns.some((d) => d.dedupKey === dedupKey)) {
+    let parsedPayout: number | null = null;
+    if (manualPayout.trim()) {
+      const numericPayout = Number(manualPayout);
+      if (!Number.isFinite(numericPayout) || numericPayout < 0) {
+        setError('Known $/1K payout must be a non-negative number.');
+        return;
+      }
+      parsedPayout = numericPayout;
+    }
+
+    const initialDedupKey = buildDedupKey(safeUrl, cleanCreator, cleanTitle);
+    if (discoveredCampaigns.some((d) => d.dedupKey === initialDedupKey)) {
       setError('This campaign URL is already tracked in your discovered leads.');
+      return;
+    }
+    if (savedCampaigns.some((s) => s.dedupKey === initialDedupKey)) {
+      setError('This campaign URL is already saved in your workspace.');
       return;
     }
 
     setAddingManual(true);
     try {
       const verification = await verifyCampaignLink(safeUrl);
+      const resolvedUrl = sanitizeHref(verification.finalUrl || safeUrl) || safeUrl;
+      const finalDedupKey = buildDedupKey(resolvedUrl, cleanCreator, cleanTitle);
+
+      if (
+        finalDedupKey !== initialDedupKey &&
+        discoveredCampaigns.some((d) => d.dedupKey === finalDedupKey)
+      ) {
+        setError('This campaign redirects to a URL already tracked in your discovered leads.');
+        return;
+      }
+      if (
+        finalDedupKey !== initialDedupKey &&
+        savedCampaigns.some((s) => s.dedupKey === finalDedupKey)
+      ) {
+        setError('This campaign redirects to a URL already saved in your workspace.');
+        return;
+      }
+
       const nowIso = new Date().toISOString();
-      const host = new URL(safeUrl).hostname.replace(/^www\./, '');
-      const parsedPayout =
-        manualPayout.trim() && Number.isFinite(Number(manualPayout)) && Number(manualPayout) >= 0
-          ? Number(manualPayout)
-          : null;
+      const host = new URL(resolvedUrl).hostname.replace(/^www\./, '');
 
       await saveDiscoveredCampaign(uid, {
-        dedupKey,
+        dedupKey: finalDedupKey,
         campaignName: cleanTitle,
         creatorOrBrand: cleanCreator,
         sourceName: host,
-        originalUrl: verification.finalUrl || safeUrl,
+        originalUrl: resolvedUrl,
         niches: selectedNiches.slice(0, 3),
         payoutSummary:
           parsedPayout !== null ? `$${parsedPayout.toFixed(2)} / 1K views` : 'Not specified (manual lead)',
@@ -276,7 +361,6 @@ export function DiscoveryView({
         deadline: 'Not specified',
         snippet:
           manualSnippet.trim() ||
-          verification.reason ||
           'Manually imported campaign lead. Run Gemini analysis to extract full payout & rule details.',
         verificationStatus: verification.verificationStatus,
         discoveredAt: nowIso,
@@ -288,6 +372,7 @@ export function DiscoveryView({
       setManualCreator('');
       setManualPayout('');
       setManualSnippet('');
+      setStatusBanner(`Manual lead "${cleanTitle}" verified (${verification.verificationStatus}) and added.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save manual lead.');
     } finally {
@@ -297,11 +382,18 @@ export function DiscoveryView({
 
   const handleVerifyLink = async (lead: DiscoveredCampaign) => {
     setCheckingId(lead.id);
+    setError(null);
     try {
-      const res = await verifyCampaignLink(lead.originalUrl);
+      const targetUrl = localVerificationOverrides[lead.id]?.finalUrl || lead.originalUrl;
+      const res = await verifyCampaignLink(targetUrl);
       setLocalVerificationOverrides((prev) => ({
         ...prev,
-        [lead.id]: { status: res.verificationStatus, lastCheckedAt: res.lastCheckedAt },
+        [lead.id]: {
+          status: res.verificationStatus,
+          lastCheckedAt: res.lastCheckedAt,
+          reason: res.reason || undefined,
+          finalUrl: res.finalUrl || undefined,
+        },
       }));
       if (lead.discoveredByUid === uid) {
         await updateDiscoveredVerification(lead.id, res.verificationStatus, res.lastCheckedAt);
@@ -313,11 +405,36 @@ export function DiscoveryView({
     }
   };
 
+  const handleDeleteLead = async (lead: DiscoveredCampaign) => {
+    if (lead.discoveredByUid !== uid) return;
+    setDeletingId(lead.id);
+    setError(null);
+    setStatusBanner(null);
+    try {
+      await deleteDiscoveredCampaign(lead.id);
+      setLocalVerificationOverrides((prev) => {
+        if (!(lead.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[lead.id];
+        return next;
+      });
+      setStatusBanner(`Removed "${lead.campaignName}" from your discovery feed.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete lead.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const handleSaveToWorkspace = async (lead: DiscoveredCampaign) => {
     setSavingId(lead.id);
+    setError(null);
+    setStatusBanner(null);
     try {
-      const effectiveStatus = localVerificationOverrides[lead.id]?.status || lead.verificationStatus;
-      const effectiveChecked = localVerificationOverrides[lead.id]?.lastCheckedAt || lead.lastCheckedAt;
+      const override = localVerificationOverrides[lead.id];
+      const effectiveStatus = override?.status || lead.verificationStatus;
+      const effectiveChecked = override?.lastCheckedAt || lead.lastCheckedAt;
+      const effectiveUrl = sanitizeHref(override?.finalUrl || lead.originalUrl) || lead.originalUrl;
       const scores = computeMatchScores(
         {
           payoutPer1k: lead.verifiedPayoutPer1k,
@@ -340,7 +457,7 @@ export function DiscoveryView({
         campaignName: lead.campaignName,
         creatorOrBrand: lead.creatorOrBrand,
         sourceName: lead.sourceName,
-        originalUrl: lead.originalUrl,
+        originalUrl: effectiveUrl,
         campaignType: lead.campaignType,
         status: 'Saved',
         verificationStatus: effectiveStatus,
@@ -358,6 +475,7 @@ export function DiscoveryView({
         discoveredAt: lead.discoveredAt,
         lastCheckedAt: effectiveChecked,
       });
+      setStatusBanner(`Saved "${lead.campaignName}" to your workspace.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save campaign.');
     } finally {
@@ -387,8 +505,12 @@ export function DiscoveryView({
     Boolean(filterMinPayout.trim()) ||
     filterHasDeadline;
 
-  const uniqueSources = Array.from(new Set(discoveredCampaigns.map((d) => d.sourceName)));
-  const uniqueTypes = Array.from(new Set(discoveredCampaigns.map((d) => d.campaignType)));
+  const uniqueSources = Array.from(
+    new Set(discoveredCampaigns.map((d) => d.sourceName).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b));
+  const uniqueTypes = Array.from(
+    new Set(discoveredCampaigns.map((d) => d.campaignType).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b));
 
   const leadMatchById = new Map<string, CampaignMatchReport>();
   for (const lead of discoveredCampaigns) {
@@ -424,18 +546,18 @@ export function DiscoveryView({
       if (filterNiche !== 'All' && !lead.niches.some((n) => n.toLowerCase() === filterNiche.toLowerCase())) {
         return false;
       }
-      if (
-        filterCreator.trim() &&
-        !lead.creatorOrBrand.toLowerCase().includes(filterCreator.trim().toLowerCase()) &&
-        !lead.campaignName.toLowerCase().includes(filterCreator.trim().toLowerCase())
-      ) {
-        return false;
+      const cq = filterCreator.trim().toLowerCase();
+      if (cq) {
+        const creatorHay = `${lead.creatorOrBrand} ${lead.campaignName} ${lead.sourceName} ${lead.snippet}`.toLowerCase();
+        if (!creatorHay.includes(cq)) return false;
       }
-      if (
-        filterPlatform !== 'All' &&
-        !lead.supportedPlatforms.some((p) => p.toLowerCase().includes(filterPlatform.toLowerCase()))
-      ) {
-        return false;
+      if (filterPlatform !== 'All') {
+        const fp = filterPlatform.toLowerCase();
+        const matchesPlatform = lead.supportedPlatforms.some((p) => {
+          const lp = p.toLowerCase();
+          return lp === fp || lp.includes(fp) || fp.includes(lp);
+        });
+        if (!matchesPlatform) return false;
       }
       if (filterStatus !== 'All' && effectiveStatus !== filterStatus) {
         return false;
@@ -448,7 +570,7 @@ export function DiscoveryView({
       }
       if (filterMinPayout.trim()) {
         const minVal = Number(filterMinPayout);
-        if (!Number.isNaN(minVal) && minVal > 0) {
+        if (Number.isFinite(minVal) && minVal > 0) {
           if (lead.verifiedPayoutPer1k === null || lead.verifiedPayoutPer1k < minVal) {
             return false;
           }
@@ -535,9 +657,25 @@ export function DiscoveryView({
                 type="text"
                 value={keywords}
                 onChange={(e) => setKeywords(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !searching) {
+                    e.preventDefault();
+                    void executeDiscovery('manual');
+                  }
+                }}
                 placeholder="e.g. paid podcast clipping program, creator bounty, MrBeast, Iman Gadzhi..."
-                className="w-full pl-9 pr-3 py-2 text-sm bg-[#080A0F] border border-white/10 rounded-lg text-white placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
+                className="w-full pl-9 pr-8 py-2 text-sm bg-[#080A0F] border border-white/10 rounded-lg text-white placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
               />
+              {keywords && (
+                <button
+                  type="button"
+                  onClick={() => setKeywords('')}
+                  aria-label="Clear keywords"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 p-0.5"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
             {(preferences.searchKeywords?.length || 0) > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -619,8 +757,30 @@ export function DiscoveryView({
         </div>
 
         {error && (
-          <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-500/30 text-xs text-rose-300">
-            {error}
+          <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-500/30 text-xs text-rose-300 flex items-center justify-between gap-2">
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              aria-label="Dismiss error"
+              className="text-rose-300 hover:text-white p-0.5 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {statusBanner && (
+          <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-300 flex items-center justify-between gap-2">
+            <span>{statusBanner}</span>
+            <button
+              type="button"
+              onClick={() => setStatusBanner(null)}
+              aria-label="Dismiss notice"
+              className="text-emerald-300 hover:text-white p-0.5 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
 
@@ -752,13 +912,13 @@ export function DiscoveryView({
 
       {/* Result Filters & Sorting */}
       <div className="bg-[#10131C] border border-white/[0.08] rounded-xl p-4 space-y-3">
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-9 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
           <input
             type="text"
             value={filterCreator}
             onChange={(e) => setFilterCreator(e.target.value)}
-            placeholder="Filter creator..."
-            className="px-2.5 py-1.5 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-white placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
+            placeholder="Search creator, title, or keyword..."
+            className="sm:col-span-2 lg:col-span-1 px-2.5 py-1.5 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-white placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
           />
           <select
             value={filterNiche}
@@ -766,7 +926,7 @@ export function DiscoveryView({
             className="px-2.5 py-1.5 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-slate-200"
           >
             <option value="All">All Niches</option>
-            {allNiches.map((n) => (
+            {filterNicheOptions.map((n) => (
               <option key={n} value={n}>{n}</option>
             ))}
           </select>
@@ -776,7 +936,7 @@ export function DiscoveryView({
             className="px-2.5 py-1.5 text-xs bg-[#080A0F] border border-white/10 rounded-lg text-slate-200"
           >
             <option value="All">All Platforms</option>
-            {SUPPORTED_PLATFORMS.map((p) => (
+            {filterPlatformOptions.map((p) => (
               <option key={p} value={p}>{p}</option>
             ))}
           </select>
@@ -889,10 +1049,26 @@ export function DiscoveryView({
           </div>
         ) : (
           filteredLeads.map((lead) => {
-            const alreadySaved = savedCampaigns.some((s) => s.dedupKey === lead.dedupKey);
-            const effectiveStatus = localVerificationOverrides[lead.id]?.status || lead.verificationStatus;
-            const effectiveChecked = localVerificationOverrides[lead.id]?.lastCheckedAt || lead.lastCheckedAt;
-            const safeUrl = sanitizeHref(lead.originalUrl);
+            const override = localVerificationOverrides[lead.id];
+            const effectiveStatus = override?.status || lead.verificationStatus;
+            const effectiveChecked = override?.lastCheckedAt || lead.lastCheckedAt;
+            const verificationReason = override?.reason;
+            const effectiveUrlRaw = override?.finalUrl || lead.originalUrl;
+            const safeUrl = sanitizeHref(effectiveUrlRaw);
+            const effectiveDedupKey = buildDedupKey(
+              effectiveUrlRaw,
+              lead.creatorOrBrand,
+              lead.campaignName,
+            );
+            const alreadySaved = savedCampaigns.some((s) => {
+              const savedDerived = buildDedupKey(s.originalUrl, s.creatorOrBrand, s.campaignName);
+              return (
+                s.dedupKey === lead.dedupKey ||
+                s.dedupKey === effectiveDedupKey ||
+                savedDerived === lead.dedupKey ||
+                savedDerived === effectiveDedupKey
+              );
+            });
             const matchReport = leadMatchById.get(lead.id)!;
             const statusColor =
               effectiveStatus === 'Campaign details confirmed' ||
@@ -941,6 +1117,12 @@ export function DiscoveryView({
                     </p>
 
                     <p className="text-xs text-slate-400 leading-relaxed">{lead.snippet}</p>
+
+                    {verificationReason && (
+                      <p className="text-[11px] text-amber-300/90 bg-amber-950/30 border border-amber-500/20 rounded-md px-2.5 py-1.5">
+                        Link check note: {verificationReason}
+                      </p>
+                    )}
 
                     <div className="mt-2 bg-[#080A0F] border border-white/[0.06] rounded-lg px-3 py-2 space-y-1 text-[11px]">
                       <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
@@ -995,7 +1177,7 @@ export function DiscoveryView({
                       <span>·</span>
                       <span className="inline-flex items-center gap-1 font-mono">
                         <Clock className="w-3 h-3" />
-                        Discovered {lead.discoveredAt.slice(0, 10)}
+                        Discovered {lead.discoveredAt ? lead.discoveredAt.slice(0, 10) : 'Recently'}
                       </span>
                       {effectiveChecked && (
                         <>
@@ -1026,7 +1208,7 @@ export function DiscoveryView({
                     <button
                       type="button"
                       onClick={() =>
-                        onAnalyzeLeadUrl(lead.originalUrl, lead.campaignName, lead.creatorOrBrand, 'url')
+                        onAnalyzeLeadUrl(effectiveUrlRaw, lead.campaignName, lead.creatorOrBrand, 'url')
                       }
                       className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/30 text-violet-200 transition-colors whitespace-nowrap"
                     >
@@ -1055,6 +1237,19 @@ export function DiscoveryView({
                           <span>Open</span>
                           <ExternalLink className="w-3 h-3" />
                         </a>
+                      )}
+
+                      {lead.discoveredByUid === uid && (
+                        <button
+                          type="button"
+                          disabled={deletingId === lead.id}
+                          onClick={() => handleDeleteLead(lead)}
+                          aria-label={`Remove ${lead.campaignName}`}
+                          title="Remove lead"
+                          className="inline-flex items-center justify-center p-1.5 text-xs font-medium rounded-lg bg-white/[0.04] hover:bg-rose-950/50 border border-white/10 hover:border-rose-500/30 text-slate-400 hover:text-rose-300 transition-colors disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       )}
                     </div>
                   </div>
